@@ -12,7 +12,7 @@ class LLMConfig(BaseModel):
 
 
 class WhisperXConfig(BaseModel):
-    model_tier: str = Field(default="medium")
+    model_tier: str = Field(default="base")
     device: Literal["auto", "cpu", "cuda"] = "auto"
     compute_type: Literal["auto", "int8", "float16", "float32"] = "auto"
     batch_size: int = Field(default=8, ge=1, le=64)

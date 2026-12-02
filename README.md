@@ -64,7 +64,7 @@
 
 ### 2. 部署本地 WhisperX（第四步本地对齐必备）
 
-- **CPU 环境**（无 NVIDIA 显卡，推荐搭配 `tiny` / `small` / `medium` + `int8`）：
+- **CPU 环境**（无 NVIDIA 显卡，默认使用 `base` + `int8`，也可按需切换 `tiny` / `small` / `medium`）：
   ```powershell
   .\scripts\setup_env.ps1 -WithWhisperX
   ```
@@ -73,4 +73,4 @@
   .\scripts\setup_env.ps1 -WithWhisperX -Cuda
   ```
 
-安装完成后重启 `start.bat`，在右上角 **「WhisperX 模型管理」** 中选择模型等级（如 `medium` / `tiny`）并一键下载到 `models/whisperx/<等级>/` 即可（支持填写国内镜像 `https://hf-mirror.com`）。
+安装完成后重启 `start.bat`，在右上角 **「WhisperX 模型管理」** 中选择模型等级（默认 `base`，也可按需切换 `small` / `medium` 等）并一键下载到 `models/whisperx/<等级>/` 即可（支持填写国内镜像 `https://hf-mirror.com`）。

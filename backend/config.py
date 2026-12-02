@@ -118,7 +118,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "temperature": 0.3,
     },
     "whisperx": {
-        "model_tier": "medium",
+        "model_tier": "base",
         "device": "auto",
         "compute_type": "auto",
         "batch_size": 8,
