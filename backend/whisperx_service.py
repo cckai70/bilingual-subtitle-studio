@@ -402,18 +402,27 @@ def _normalize_hf_endpoint(hf_endpoint: str) -> str:
 
 
 def _sync_hf_hub_endpoint(endpoint: str) -> None:
-    """Update huggingface_hub's cached ENDPOINT constant if already imported."""
-    hf_constants = sys.modules.get("huggingface_hub.constants")
-    if hf_constants is not None and hasattr(hf_constants, "ENDPOINT"):
-        try:
-            hf_constants.ENDPOINT = endpoint
-        except Exception:
-            pass
+    """Update huggingface_hub's cached ENDPOINT and URL template across loaded modules."""
+    template = endpoint + "/{repo_id}/resolve/{revision}/{filename}"
+    for mod_name in ("huggingface_hub.constants", "huggingface_hub.file_download"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        if hasattr(mod, "ENDPOINT"):
+            try:
+                mod.ENDPOINT = endpoint
+            except Exception:
+                pass
+        if hasattr(mod, "HUGGINGFACE_CO_URL_TEMPLATE"):
+            try:
+                mod.HUGGINGFACE_CO_URL_TEMPLATE = template
+            except Exception:
+                pass
 
 
 @contextlib.contextmanager
 def _hf_endpoint_context(hf_endpoint: str) -> Iterator[str]:
-    """Temporarily apply HF_ENDPOINT to both os.environ and loaded huggingface_hub.constants."""
+    """Temporarily apply HF_ENDPOINT to both os.environ and loaded huggingface_hub modules."""
     endpoint = _normalize_hf_endpoint(hf_endpoint)
     old_env = os.environ.get("HF_ENDPOINT")
     hf_constants = sys.modules.get("huggingface_hub.constants")
@@ -427,12 +436,7 @@ def _hf_endpoint_context(hf_endpoint: str) -> Iterator[str]:
             os.environ.pop("HF_ENDPOINT", None)
         else:
             os.environ["HF_ENDPOINT"] = old_env
-        hf_constants = sys.modules.get("huggingface_hub.constants")
-        if hf_constants is not None and hasattr(hf_constants, "ENDPOINT"):
-            try:
-                hf_constants.ENDPOINT = old_const or old_env or _DEFAULT_HF_ENDPOINT
-            except Exception:
-                pass
+        _sync_hf_hub_endpoint(old_const or old_env or _DEFAULT_HF_ENDPOINT)
 
 
 def _is_network_or_ssl_error(exc: Exception) -> bool:
@@ -508,10 +512,15 @@ def _patch_torchaudio_compat() -> None:
 
 def _format_hf_download_error(exc: Exception, endpoint: str) -> str:
     raw = str(exc)
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None:
+        cause_text = f"{type(cause).__name__}: {cause}"
+        if cause_text not in raw:
+            raw = f"{raw}（底层原因：{cause_text}）"
     if not _is_network_or_ssl_error(exc):
         return raw
     if "huggingface.co" in endpoint.lower():
-        hint = "（提示：检测到 SSL/网络连接中断。请检查代理/VPN 是否正常，或点击“国内镜像”使用 https://hf-mirror.com 后重试。）"
+        hint = "（提示：检测到 SSL/网络连接中断。请检查代理/VPN 节点是否稳定，或尝试切换代理节点/开启 TUN 模式后重试。）"
     else:
         hint = f"（提示：通过镜像 {endpoint} 连接发生 SSL/网络中断。若本机已开启代理/VPN，请清空“HuggingFace 下载镜像”改用官方源重试；若未开代理，请检查系统代理设置后重试。）"
     return f"{raw}\n{hint}"
@@ -588,6 +597,8 @@ def start_model_download_job(
                                 repo_id=tier_meta["hf_repo"],
                                 local_dir=str(tier_dir),
                                 endpoint=candidate_ep,
+                                max_workers=2,
+                                etag_timeout=30,
                             )
                             last_exc = None
                             working_endpoint = candidate_ep
