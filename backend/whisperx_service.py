@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid
@@ -1315,17 +1316,28 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
         _update_job(job_id, progress=end_pct)
 
     def _cleanup_broken_dists() -> None:
-        site_pkgs = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages"
-        if not site_pkgs.is_dir():
-            return
-        for item in site_pkgs.glob("~*"):
-            try:
-                if item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                else:
-                    item.unlink(missing_ok=True)
-            except Exception:
-                pass
+        candidates: list[Path] = []
+        purelib = sysconfig.get_paths().get("purelib")
+        if purelib:
+            candidates.append(Path(purelib))
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "Lib" / "site-packages")
+        candidates.append(exe_dir.parent / "Lib" / "site-packages")
+
+        seen: set[Path] = set()
+        for site_pkgs in candidates:
+            resolved = site_pkgs.resolve()
+            if resolved in seen or not resolved.is_dir():
+                continue
+            seen.add(resolved)
+            for item in resolved.glob("~*"):
+                try:
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        item.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def _worker() -> None:
         try:

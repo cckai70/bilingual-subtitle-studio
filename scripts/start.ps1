@@ -12,10 +12,17 @@ $ProgressPreference = "SilentlyContinue"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectRoot
 
-$VenvPy = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-if ((-not $Stop) -and (-not (Test-Path $VenvPy))) {
-    Write-Host "未检测到 .venv 虚拟环境，正在先运行基础环境初始化..." -ForegroundColor Yellow
+$PortablePyDir = Join-Path $ProjectRoot "runtime\python"
+$PythonExe = Join-Path $PortablePyDir "python.exe"
+$EnvReadyMarker = Join-Path $PortablePyDir ".env_ready"
+if ((-not $Stop) -and ((-not (Test-Path $PythonExe)) -or (-not (Test-Path $EnvReadyMarker)))) {
+    Write-Host "未检测到内置 Python 3.12 便携环境，正在自动下载并初始化..." -ForegroundColor Yellow
     & "$PSScriptRoot\setup_env.ps1"
+}
+
+if (Test-Path $PortablePyDir) {
+    $env:PATH = "$PortablePyDir;$PortablePyDir\Scripts;$env:PATH"
+    $env:PYTHONUTF8 = "1"
 }
 
 $LogDir = Join-Path $ProjectRoot "data\logs"
@@ -106,7 +113,7 @@ if ($Stop) {
 $Url = "http://${BindHost}:${Port}"
 
 if ($Background) {
-    $Proc = Start-Process -FilePath $VenvPy `
+    $Proc = Start-Process -FilePath $PythonExe `
         -ArgumentList @("-m", "uvicorn", "backend.app:app", "--host", $BindHost, "--port", "$Port") `
         -WorkingDirectory $ProjectRoot `
         -WindowStyle Hidden `
@@ -159,4 +166,4 @@ if (-not $NoBrowser) {
     } -ArgumentList $Url | Out-Null
 }
 
-& $VenvPy -m uvicorn backend.app:app --host $BindHost --port $Port
+& $PythonExe -m uvicorn backend.app:app --host $BindHost --port $Port

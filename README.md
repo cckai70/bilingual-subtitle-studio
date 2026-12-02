@@ -35,10 +35,10 @@
 
 ## 环境要求（Prerequisites）
 
-- **操作系统**：Windows 10 / 11（提供一键 `.bat` / PowerShell 脚本）
-- **Python**：3.10 – 3.12（推荐 3.12）
-- **Node.js**：18+（首次初始化时用于自动构建 `frontend/dist`）
+- **操作系统**：Windows 10 / 11（64 位，提供一键 `.bat` / PowerShell 脚本）
+- **Python**：**无需手动安装**（首次运行 `start.bat` 会自动从阿里镜像下载内置 Python 3.12 便携版到 `runtime/python/`，不依赖系统 Python）
 - **FFmpeg**：需安装并加入系统 `PATH`（第四步本地 WhisperX 音频解码与时长检测必备）
+- **Node.js**（可选，仅修改前端源码重新构建时需要）：仓库已内置构建好的 `frontend/dist/`，普通使用无需安装 Node.js
 
 > 隐私说明：大模型 API Key、上传媒体与历史记录均保存在本地 `data/` 目录（已在 `.gitignore` 中排除），不会随代码提交。
 
@@ -48,7 +48,7 @@
 
 ### 1. 首次运行与日常启停
 
-首次拉取代码后直接双击 `start.bat`（或运行 `.\scripts\setup_env.ps1`）会自动创建 `.venv`、安装后端依赖并构建前端界面。
+首次拉取代码后直接双击 `start.bat`（或运行 `.\scripts\setup_env.ps1`）会自动从阿里镜像下载 Python 3.12 便携版到 `runtime/python/` 并安装后端依赖（仓库已内置 `frontend/dist/`，无需预先安装 Python 或 Node.js）。
 
 - **启动**：双击根目录的 `start.bat`（后台静默运行，运行后自动隐藏命令行窗口并打开浏览器）。
 - **重启**：双击根目录的 `restart.bat`（自动结束旧服务进程并后台静默重启，运行后自动隐藏窗口）。
