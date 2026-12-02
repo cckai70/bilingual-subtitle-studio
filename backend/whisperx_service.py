@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import collections
 import contextlib
 import difflib
 import importlib
 import importlib.metadata
 import io
+import math
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -256,18 +259,25 @@ def map_lines_to_word_timestamps(
     SequenceMatcher DP alignment + monotonic interpolation, preserving exact cue count.
     """
     # 1. Clean & interpolate any WhisperX words missing timestamps
+    def _clean_ts(val: Any) -> float | None:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return None if (math.isnan(f) or math.isinf(f)) else f
+        except (TypeError, ValueError):
+            return None
+
     clean_wx: list[dict[str, Any]] = []
     for w in aligned_words:
         tok = _norm_token(str(w.get("word", "")))
         if not tok:
             continue
-        start = w.get("start")
-        end = w.get("end")
         clean_wx.append(
             {
                 "tok": tok,
-                "start": float(start) if start is not None else None,
-                "end": float(end) if end is not None else None,
+                "start": _clean_ts(w.get("start")),
+                "end": _clean_ts(w.get("end")),
             }
         )
 
@@ -617,6 +627,13 @@ def _is_network_or_ssl_error(exc: Exception) -> bool:
     return False
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
 def _patch_torchaudio_compat() -> None:
     """
     Restore legacy torchaudio attributes removed in torchaudio >= 2.9 (e.g. AudioMetaData,
@@ -660,11 +677,164 @@ def _patch_torchaudio_compat() -> None:
         torchaudio.set_audio_backend = lambda *args, **kwargs: None  # type: ignore[attr-defined]
 
 
+def _patch_whisperx_runtime_compat() -> None:
+    """
+    Ensure WhisperX + Pyannote VAD + Wav2Vec2 alignment work seamlessly across PyTorch >= 2.6,
+    torchaudio >= 2.9, and restricted/offline NLTK environments:
+      1. Patch removed torchaudio symbols before pyannote.audio is imported.
+      2. Allowlist OmegaConf / Pyannote / Lightning checkpoint globals for PyTorch >= 2.6
+         `torch.load(..., weights_only=True)` default, with a trusted-local-checkpoint fallback
+         on `lightning_fabric.utilities.cloud_io._load`.
+      3. Harden `whisperx.alignment.nltk_load` so missing/inaccessible `punkt_tab` data falls
+         back cleanly to `PunktSentenceTokenizer()` instead of aborting forced alignment.
+    """
+    _patch_torchaudio_compat()
+
+    try:
+        import torch  # type: ignore
+    except ImportError:
+        return
+
+    # 1. Register safe globals for PyTorch >= 2.6 weights_only=True unpickler
+    add_safe_globals = getattr(getattr(torch, "serialization", None), "add_safe_globals", None)
+    if callable(add_safe_globals):
+        safe_globals: list[Any] = [
+            list,
+            dict,
+            tuple,
+            set,
+            frozenset,
+            int,
+            float,
+            str,
+            bool,
+            bytes,
+            slice,
+            complex,
+            Any,
+            collections.defaultdict,
+            collections.OrderedDict,
+        ]
+        torch_ver_cls = getattr(getattr(torch, "torch_version", None), "TorchVersion", None)
+        if torch_ver_cls is not None:
+            safe_globals.append(torch_ver_cls)
+
+        for mod_name, attr_names in (
+            ("omegaconf", ("ListConfig", "DictConfig")),
+            ("omegaconf.base", ("ContainerMetadata", "Metadata", "Node")),
+            (
+                "omegaconf.nodes",
+                (
+                    "AnyNode",
+                    "ValueNode",
+                    "StringNode",
+                    "IntegerNode",
+                    "FloatNode",
+                    "BooleanNode",
+                    "BytesNode",
+                    "PathNode",
+                    "EnumNode",
+                ),
+            ),
+            ("pyannote.audio.core.model", ("Introspection",)),
+            ("pyannote.audio.core.task", ("Specifications", "Problem", "Resolution", "Task")),
+            ("pyannote.core", ("Segment", "Timeline", "Annotation", "SlidingWindow", "SlidingWindowFeature")),
+        ):
+            try:
+                mod = importlib.import_module(mod_name)
+                for attr in attr_names:
+                    obj = getattr(mod, attr, None)
+                    if obj is not None:
+                        safe_globals.append(obj)
+            except Exception:
+                pass
+
+        try:
+            add_safe_globals(safe_globals)
+        except Exception:
+            pass
+
+    # 2. Wrap lightning_fabric checkpoint loader with trusted local fallback if an unlisted
+    #    Pyannote/Fairseq class still triggers PyTorch 2.6+ WeightsUnpickler on local model files
+    try:
+        import lightning_fabric.utilities.cloud_io as lf_cloud_io  # type: ignore
+
+        orig_lf_load = lf_cloud_io._load
+        if not getattr(orig_lf_load, "_bss_safe_patched", False):
+            def _is_trusted_local_checkpoint(path_or_url: Any) -> bool:
+                if not isinstance(path_or_url, (str, Path)):
+                    return False
+                try:
+                    resolved = Path(path_or_url).resolve()
+                except Exception:
+                    return False
+                if not resolved.is_file():
+                    return False
+                trusted_roots = [MODELS_ROOT.resolve()]
+                try:
+                    import whisperx as _wx  # type: ignore
+                    trusted_roots.append((Path(_wx.__file__).resolve().parent / "assets").resolve())
+                except Exception:
+                    pass
+                return any(resolved.is_relative_to(root) for root in trusted_roots)
+
+            def _compat_lf_load(
+                path_or_url: Any,
+                map_location: Any = None,
+                weights_only: bool | None = None,
+            ) -> Any:
+                try:
+                    return orig_lf_load(path_or_url, map_location=map_location, weights_only=weights_only)
+                except pickle.UnpicklingError as exc:
+                    if weights_only is None and "Weights only load failed" in str(exc) and _is_trusted_local_checkpoint(path_or_url):
+                        return orig_lf_load(path_or_url, map_location=map_location, weights_only=False)
+                    raise
+
+            _compat_lf_load._bss_safe_patched = True  # type: ignore[attr-defined]
+            lf_cloud_io._load = _compat_lf_load  # type: ignore[assignment]
+            pa_model_mod = sys.modules.get("pyannote.audio.core.model")
+            if pa_model_mod is not None and hasattr(pa_model_mod, "pl_load"):
+                pa_model_mod.pl_load = _compat_lf_load  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    # 3. Harden WhisperX NLTK sentence tokenizer against offline/blocked punkt_tab downloads
+    #    and cache the tokenizer so WhisperX doesn't reload disk files on every segment.
+    try:
+        import nltk  # type: ignore
+        import whisperx.alignment as wx_alignment  # type: ignore
+        from nltk.tokenize.punkt import PunktSentenceTokenizer  # type: ignore
+
+        local_nltk_dir = str((MODELS_ROOT / "nltk_data").resolve())
+        if local_nltk_dir not in nltk.data.path:
+            nltk.data.path.insert(0, local_nltk_dir)
+
+        orig_nltk_load = wx_alignment.nltk_load
+        if not getattr(orig_nltk_load, "_bss_safe_patched", False):
+            splitter_cache: dict[str, Any] = {}
+
+            def _safe_nltk_load(resource_url: str, *args: Any, **kwargs: Any) -> Any:
+                if not args and not kwargs and resource_url in splitter_cache:
+                    return splitter_cache[resource_url]
+                try:
+                    tok = orig_nltk_load(resource_url, *args, **kwargs)
+                except Exception:
+                    tok = PunktSentenceTokenizer()
+                if not args and not kwargs:
+                    splitter_cache[resource_url] = tok
+                return tok
+
+            _safe_nltk_load._bss_safe_patched = True  # type: ignore[attr-defined]
+            wx_alignment.nltk_load = _safe_nltk_load  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def _format_hf_download_error(exc: Exception, endpoint: str) -> str:
-    raw = str(exc)
+    raw = _strip_ansi(str(exc))
     cause = exc.__cause__ or exc.__context__
     if cause is not None:
-        cause_text = f"{type(cause).__name__}: {cause}"
+        cause_text = _strip_ansi(f"{type(cause).__name__}: {cause}")
         if cause_text not in raw:
             raw = f"{raw}（底层原因：{cause_text}）"
     if not _is_network_or_ssl_error(exc):
@@ -846,7 +1016,7 @@ def start_model_download_job(
                         watcher.start()
                         try:
                             import torch  # type: ignore
-                            _patch_torchaudio_compat()
+                            _patch_whisperx_runtime_compat()
                             import whisperx  # type: ignore
 
                             _sync_hf_hub_endpoint(working_endpoint, disable_xet=True)
@@ -925,7 +1095,7 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
                 resolved_endpoint = active_ep
                 try:
                     import torch  # type: ignore
-                    _patch_torchaudio_compat()
+                    _patch_whisperx_runtime_compat()
                     import whisperx  # type: ignore
                 except ImportError as exc:
                     raise RuntimeError(
@@ -1214,7 +1384,14 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
             _update_job(job_id, progress=95, message="步骤 2/2：正在校验本地 PyTorch 与 WhisperX 运行环境...")
             importlib.invalidate_caches()
             verify = subprocess.run(
-                [py, "-c", "import torch, torchaudio, whisperx; print('PyTorch:', torch.__version__, 'torchaudio:', torchaudio.__version__, 'CUDA:', torch.cuda.is_available())"],
+                [
+                    py,
+                    "-c",
+                    "from backend.whisperx_service import _patch_whisperx_runtime_compat; "
+                    "_patch_whisperx_runtime_compat(); "
+                    "import torch, torchaudio, whisperx; "
+                    "print('PyTorch:', torch.__version__, 'torchaudio:', torchaudio.__version__, 'CUDA:', torch.cuda.is_available())",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=90,

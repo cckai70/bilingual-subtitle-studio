@@ -67,21 +67,27 @@ export const Step4Align: React.FC<Step4AlignProps> = ({
   // Poll alignment job
   useEffect(() => {
     if (!job || job.status === 'completed' || job.status === 'failed') return;
+    let consecutiveErrors = 0;
     const timer = window.setInterval(async () => {
       try {
         const updated = await getJobStatus(job.job_id);
+        consecutiveErrors = 0;
         setJob(updated);
         if (updated.status === 'completed' && Array.isArray(updated.result?.cues)) {
+          setError(null);
           onCuesChange(updated.result.cues);
           onAlignCompleted?.(updated.result.cues);
           window.clearInterval(timer);
         } else if (updated.status === 'failed') {
-          setError(updated.error || updated.message);
+          setError(null);
           window.clearInterval(timer);
         }
       } catch (err: any) {
-        setError(err.message || '查询对齐任务失败');
-        window.clearInterval(timer);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          setError(err.message || '查询对齐任务状态连续失败，请检查后端服务是否正常运行。');
+          window.clearInterval(timer);
+        }
       }
     }, 1000);
     return () => window.clearInterval(timer);
@@ -258,13 +264,13 @@ export const Step4Align: React.FC<Step4AlignProps> = ({
               <div className="progress-track" style={{ marginBottom: 6 }}>
                 <div className="progress-fill" style={{ width: `${job.progress}%` }} />
               </div>
-              <div style={{ fontSize: 12 }}>{job.message}</div>
+              <div style={{ fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{job.message}</div>
             </div>
           </div>
         )}
 
         {error && (
-          <div className="alert alert-danger" style={{ marginBottom: 14 }}>
+          <div className="alert alert-danger" style={{ marginBottom: 14, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
             {error}
           </div>
         )}
