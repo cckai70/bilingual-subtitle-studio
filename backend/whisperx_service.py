@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import difflib
 import importlib
 import importlib.metadata
@@ -12,7 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import ALIGN_MODEL_DIR, MODELS_ROOT, PROJECT_ROOT, WHISPERX_MODEL_TIERS, ensure_directories, get_tier_dir
 from .models_schema import WhisperXConfig
@@ -392,6 +393,76 @@ def map_lines_to_word_timestamps(
     return raw_cues
 
 
+_DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+
+
+def _normalize_hf_endpoint(hf_endpoint: str) -> str:
+    cleaned = (hf_endpoint or "").strip().rstrip("/")
+    return cleaned or _DEFAULT_HF_ENDPOINT
+
+
+def _sync_hf_hub_endpoint(endpoint: str) -> None:
+    """Update huggingface_hub's cached ENDPOINT constant if already imported."""
+    hf_constants = sys.modules.get("huggingface_hub.constants")
+    if hf_constants is not None and hasattr(hf_constants, "ENDPOINT"):
+        try:
+            hf_constants.ENDPOINT = endpoint
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _hf_endpoint_context(hf_endpoint: str) -> Iterator[str]:
+    """Temporarily apply HF_ENDPOINT to both os.environ and loaded huggingface_hub.constants."""
+    endpoint = _normalize_hf_endpoint(hf_endpoint)
+    old_env = os.environ.get("HF_ENDPOINT")
+    hf_constants = sys.modules.get("huggingface_hub.constants")
+    old_const = getattr(hf_constants, "ENDPOINT", None) if hf_constants is not None else None
+    try:
+        os.environ["HF_ENDPOINT"] = endpoint
+        _sync_hf_hub_endpoint(endpoint)
+        yield endpoint
+    finally:
+        if old_env is None:
+            os.environ.pop("HF_ENDPOINT", None)
+        else:
+            os.environ["HF_ENDPOINT"] = old_env
+        hf_constants = sys.modules.get("huggingface_hub.constants")
+        if hf_constants is not None and hasattr(hf_constants, "ENDPOINT"):
+            try:
+                hf_constants.ENDPOINT = old_const or old_env or _DEFAULT_HF_ENDPOINT
+            except Exception:
+                pass
+
+
+def _is_network_or_ssl_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    keywords = (
+        "unexpected_eof",
+        "ssl",
+        "connecterror",
+        "connectionerror",
+        "proxyerror",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "eof occurred",
+        "cannot find the appropriate snapshot folder",
+    )
+    return any(k in msg for k in keywords)
+
+
+def _format_hf_download_error(exc: Exception, endpoint: str) -> str:
+    raw = str(exc)
+    if not _is_network_or_ssl_error(exc):
+        return raw
+    if "huggingface.co" in endpoint.lower():
+        hint = "（提示：检测到 SSL/网络连接中断。请检查代理/VPN 是否正常，或点击“国内镜像”使用 https://hf-mirror.com 后重试。）"
+    else:
+        hint = f"（提示：通过镜像 {endpoint} 连接发生 SSL/网络中断。若本机已开启代理/VPN，请清空“HuggingFace 下载镜像”改用官方源重试；若未开代理，请检查系统代理设置后重试。）"
+    return f"{raw}\n{hint}"
+
+
 def start_model_download_job(
     tier: str,
     hf_endpoint: str = "https://hf-mirror.com",
@@ -418,75 +489,95 @@ def start_model_download_job(
         }
 
     def _worker() -> None:
-        old_hf_endpoint = os.environ.get("HF_ENDPOINT")
+        resolved_endpoint = _normalize_hf_endpoint(hf_endpoint)
         try:
-            if hf_endpoint.strip():
-                os.environ["HF_ENDPOINT"] = hf_endpoint.strip().rstrip("/")
-
-            _update_job(
-                job_id,
-                status="running",
-                progress=10,
-                message=f"正在下载 {tier_meta['hf_repo']} 到 models/whisperx/{tier}/ ...",
-            )
-
-            try:
-                from huggingface_hub import snapshot_download  # type: ignore
-            except ImportError as exc:
-                raise RuntimeError(
-                    "未检测到 huggingface_hub / whisperx 依赖，请先运行 scripts/setup_env.ps1 安装本地 WhisperX 环境。"
-                ) from exc
-
-            snapshot_download(
-                repo_id=tier_meta["hf_repo"],
-                local_dir=str(tier_dir),
-            )
-
-            _update_job(
-                job_id,
-                progress=70,
-                message=f"模型 {tier} 已下载到 models/whisperx/{tier}/。",
-            )
-
-            if include_align_model:
+            with _hf_endpoint_context(hf_endpoint) as active_endpoint:
+                resolved_endpoint = active_endpoint
                 _update_job(
                     job_id,
-                    progress=75,
-                    message="正在准备英文 Wav2Vec2 对齐模型到 models/whisperx/align/ ...",
+                    status="running",
+                    progress=10,
+                    message=f"正在从 {active_endpoint} 下载 {tier_meta['hf_repo']} 到 models/whisperx/{tier}/ ...",
                 )
+
                 try:
-                    import torch  # type: ignore
-                    import whisperx  # type: ignore
+                    from huggingface_hub import snapshot_download  # type: ignore
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "未检测到 huggingface_hub / whisperx 依赖，请先运行 scripts/setup_env.ps1 安装本地 WhisperX 环境。"
+                    ) from exc
 
-                    device = "cuda" if torch.cuda.is_available() else "cpu"
-                    whisperx.load_align_model(
-                        language_code="en",
-                        device=device,
-                        model_dir=str(ALIGN_MODEL_DIR),
+                # Ensure huggingface_hub.constants.ENDPOINT is synced even if it was imported lazily above
+                _sync_hf_hub_endpoint(active_endpoint)
+
+                max_attempts = 2
+                last_exc: Exception | None = None
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        snapshot_download(
+                            repo_id=tier_meta["hf_repo"],
+                            local_dir=str(tier_dir),
+                            endpoint=active_endpoint,
+                        )
+                        last_exc = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < max_attempts and _is_network_or_ssl_error(exc):
+                            _update_job(
+                                job_id,
+                                progress=12,
+                                message=f"网络连接波动，正在第 {attempt + 1}/{max_attempts} 次重试下载 {tier_meta['hf_repo']} ({active_endpoint}) ...",
+                            )
+                            time.sleep(2.0)
+                            continue
+                        raise
+
+                if last_exc is not None:
+                    raise last_exc
+
+                _update_job(
+                    job_id,
+                    progress=70,
+                    message=f"模型 {tier} 已下载到 models/whisperx/{tier}/。",
+                )
+
+                if include_align_model:
+                    _update_job(
+                        job_id,
+                        progress=75,
+                        message="正在准备英文 Wav2Vec2 对齐模型到 models/whisperx/align/ ...",
                     )
-                except ImportError:
-                    # Allow CTranslate2 weight download even if whisperx isn't installed yet
-                    pass
+                    try:
+                        import torch  # type: ignore
+                        import whisperx  # type: ignore
 
-            _update_job(
-                job_id,
-                status="completed",
-                progress=100,
-                message=f"WhisperX {tier} 本地部署完成！保存路径：{tier_dir}",
-                result={"tier": tier, "folder_path": str(tier_dir)},
-            )
+                        _sync_hf_hub_endpoint(active_endpoint)
+                        device = "cuda" if torch.cuda.is_available() else "cpu"
+                        whisperx.load_align_model(
+                            language_code="en",
+                            device=device,
+                            model_dir=str(ALIGN_MODEL_DIR),
+                        )
+                    except ImportError:
+                        # Allow CTranslate2 weight download even if whisperx isn't installed yet
+                        pass
+
+                _update_job(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    message=f"WhisperX {tier} 本地部署完成！保存路径：{tier_dir}",
+                    result={"tier": tier, "folder_path": str(tier_dir)},
+                )
         except Exception as exc:
+            err_msg = _format_hf_download_error(exc, resolved_endpoint)
             _update_job(
                 job_id,
                 status="failed",
-                error=str(exc),
-                message=f"下载失败：{exc}",
+                error=err_msg,
+                message=f"下载失败：{err_msg}",
             )
-        finally:
-            if old_hf_endpoint is None:
-                os.environ.pop("HF_ENDPOINT", None)
-            else:
-                os.environ["HF_ENDPOINT"] = old_hf_endpoint
 
     threading.Thread(target=_worker, daemon=True).start()
     return job_id
@@ -518,10 +609,13 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
         }
 
     def _worker() -> None:
+        resolved_endpoint = _normalize_hf_endpoint(cfg.hf_endpoint)
         old_hf_endpoint = os.environ.get("HF_ENDPOINT")
+        hf_constants = sys.modules.get("huggingface_hub.constants")
+        old_hf_const = getattr(hf_constants, "ENDPOINT", None) if hf_constants is not None else None
         try:
-            if cfg.hf_endpoint.strip():
-                os.environ["HF_ENDPOINT"] = cfg.hf_endpoint.strip().rstrip("/")
+            os.environ["HF_ENDPOINT"] = resolved_endpoint
+            _sync_hf_hub_endpoint(resolved_endpoint)
 
             try:
                 import torch  # type: ignore
@@ -530,6 +624,8 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
                 raise RuntimeError(
                     "当前 Python 环境尚未安装 whisperx。请先在项目目录运行 scripts\\setup_env.ps1 完成本地 WhisperX 环境安装。"
                 ) from exc
+
+            _sync_hf_hub_endpoint(resolved_endpoint)
 
             device, compute_type = _resolve_device_and_compute(cfg)
             _update_job(
@@ -662,17 +758,19 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
                 },
             )
         except Exception as exc:
+            err_msg = _format_hf_download_error(exc, resolved_endpoint)
             _update_job(
                 job_id,
                 status="failed",
-                error=str(exc),
-                message=f"WhisperX 对齐失败：{exc}",
+                error=err_msg,
+                message=f"WhisperX 对齐失败：{err_msg}",
             )
         finally:
             if old_hf_endpoint is None:
                 os.environ.pop("HF_ENDPOINT", None)
             else:
                 os.environ["HF_ENDPOINT"] = old_hf_endpoint
+            _sync_hf_hub_endpoint(old_hf_const or old_hf_endpoint or _DEFAULT_HF_ENDPOINT)
 
     threading.Thread(target=_worker, daemon=True).start()
     return job_id
