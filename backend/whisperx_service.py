@@ -452,6 +452,49 @@ def _is_network_or_ssl_error(exc: Exception) -> bool:
     return any(k in msg for k in keywords)
 
 
+def _patch_torchaudio_compat() -> None:
+    """
+    Restore legacy torchaudio attributes removed in torchaudio >= 2.9 (e.g. AudioMetaData,
+    list_audio_backends) that pyannote.audio / whisperx still reference at import or init time.
+    """
+    try:
+        import torchaudio  # type: ignore
+    except ImportError:
+        return
+
+    if not hasattr(torchaudio, "AudioMetaData"):
+        class _CompatAudioMetaData:
+            def __init__(
+                self,
+                sample_rate: int = 16000,
+                num_frames: int = 0,
+                num_channels: int = 1,
+                bits_per_sample: int = 16,
+                encoding: str = "PCM_S",
+            ) -> None:
+                self.sample_rate = sample_rate
+                self.num_frames = num_frames
+                self.num_channels = num_channels
+                self.bits_per_sample = bits_per_sample
+                self.encoding = encoding
+
+            def __repr__(self) -> str:
+                return (
+                    f"AudioMetaData(sample_rate={self.sample_rate}, num_frames={self.num_frames}, "
+                    f"num_channels={self.num_channels}, bits_per_sample={self.bits_per_sample}, "
+                    f"encoding={self.encoding})"
+                )
+
+        torchaudio.AudioMetaData = _CompatAudioMetaData  # type: ignore[attr-defined]
+
+    if not hasattr(torchaudio, "list_audio_backends"):
+        torchaudio.list_audio_backends = lambda: ["soundfile"]  # type: ignore[attr-defined]
+    if not hasattr(torchaudio, "get_audio_backend"):
+        torchaudio.get_audio_backend = lambda: "soundfile"  # type: ignore[attr-defined]
+    if not hasattr(torchaudio, "set_audio_backend"):
+        torchaudio.set_audio_backend = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+
+
 def _format_hf_download_error(exc: Exception, endpoint: str) -> str:
     raw = str(exc)
     if not _is_network_or_ssl_error(exc):
@@ -550,6 +593,7 @@ def start_model_download_job(
                     )
                     try:
                         import torch  # type: ignore
+                        _patch_torchaudio_compat()
                         import whisperx  # type: ignore
 
                         _sync_hf_hub_endpoint(active_endpoint)
@@ -619,6 +663,7 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
 
             try:
                 import torch  # type: ignore
+                _patch_torchaudio_compat()
                 import whisperx  # type: ignore
             except ImportError as exc:
                 raise RuntimeError(
