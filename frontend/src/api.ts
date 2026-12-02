@@ -174,6 +174,7 @@ export function getWhisperXStatus(): Promise<{
   env: WhisperXEnvInfo;
   tiers: WhisperXTierInfo[];
   active_install_job?: JobStatus | null;
+  active_download_job?: JobStatus | null;
 }> {
   return apiJson('/api/whisperx/status');
 }

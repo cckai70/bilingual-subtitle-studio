@@ -4,6 +4,7 @@ import contextlib
 import difflib
 import importlib
 import importlib.metadata
+import io
 import os
 import re
 import shutil
@@ -84,6 +85,19 @@ def is_align_model_ready() -> bool:
 def get_active_install_job() -> dict[str, Any] | None:
     with _JOBS_LOCK:
         candidates = [j for j in _JOBS.values() if j.get("type") == "install_env"]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x.get("created_at", 0), reverse=True)
+        return dict(candidates[0])
+
+
+def get_active_download_job() -> dict[str, Any] | None:
+    with _JOBS_LOCK:
+        candidates = [
+            j
+            for j in _JOBS.values()
+            if j.get("type") == "download" and j.get("status") in ("queued", "running")
+        ]
         if not candidates:
             return None
         candidates.sort(key=lambda x: x.get("created_at", 0), reverse=True)
@@ -401,8 +415,8 @@ def _normalize_hf_endpoint(hf_endpoint: str) -> str:
     return cleaned or _DEFAULT_HF_ENDPOINT
 
 
-def _sync_hf_hub_endpoint(endpoint: str) -> None:
-    """Update huggingface_hub's cached ENDPOINT and URL template across loaded modules."""
+def _sync_hf_hub_endpoint(endpoint: str, disable_xet: bool | None = None) -> None:
+    """Update huggingface_hub's cached ENDPOINT, URL template, and Xet toggle across loaded modules."""
     template = endpoint + "/{repo_id}/resolve/{revision}/{filename}"
     for mod_name in ("huggingface_hub.constants", "huggingface_hub.file_download"):
         mod = sys.modules.get(mod_name)
@@ -418,25 +432,161 @@ def _sync_hf_hub_endpoint(endpoint: str) -> None:
                 mod.HUGGINGFACE_CO_URL_TEMPLATE = template
             except Exception:
                 pass
+        if disable_xet is not None and hasattr(mod, "HF_HUB_DISABLE_XET"):
+            try:
+                mod.HF_HUB_DISABLE_XET = disable_xet
+            except Exception:
+                pass
 
 
 @contextlib.contextmanager
-def _hf_endpoint_context(hf_endpoint: str) -> Iterator[str]:
-    """Temporarily apply HF_ENDPOINT to both os.environ and loaded huggingface_hub modules."""
+def _hf_endpoint_context(hf_endpoint: str, disable_xet: bool = False) -> Iterator[str]:
+    """Temporarily apply HF_ENDPOINT (and optional HF_HUB_DISABLE_XET) to env and loaded huggingface_hub modules."""
     endpoint = _normalize_hf_endpoint(hf_endpoint)
     old_env = os.environ.get("HF_ENDPOINT")
+    old_xet_env = os.environ.get("HF_HUB_DISABLE_XET")
     hf_constants = sys.modules.get("huggingface_hub.constants")
     old_const = getattr(hf_constants, "ENDPOINT", None) if hf_constants is not None else None
+    old_xet_const = getattr(hf_constants, "HF_HUB_DISABLE_XET", None) if hf_constants is not None else None
     try:
         os.environ["HF_ENDPOINT"] = endpoint
-        _sync_hf_hub_endpoint(endpoint)
+        if disable_xet:
+            os.environ["HF_HUB_DISABLE_XET"] = "1"
+        _sync_hf_hub_endpoint(endpoint, disable_xet=True if disable_xet else None)
         yield endpoint
     finally:
         if old_env is None:
             os.environ.pop("HF_ENDPOINT", None)
         else:
             os.environ["HF_ENDPOINT"] = old_env
-        _sync_hf_hub_endpoint(old_const or old_env or _DEFAULT_HF_ENDPOINT)
+        if disable_xet:
+            if old_xet_env is None:
+                os.environ.pop("HF_HUB_DISABLE_XET", None)
+            else:
+                os.environ["HF_HUB_DISABLE_XET"] = old_xet_env
+        _sync_hf_hub_endpoint(
+            old_const or old_env or _DEFAULT_HF_ENDPOINT,
+            disable_xet=old_xet_const if disable_xet else None,
+        )
+
+
+class _NullTqdmWriter(io.TextIOBase):
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def flush(self) -> None:
+        return None
+
+
+_NULL_TQDM_WRITER = _NullTqdmWriter()
+
+
+def _make_snapshot_tqdm_class(
+    job_id: str,
+    repo_id: str,
+    endpoint: str,
+    start_pct: int = 12,
+    end_pct: int = 68,
+) -> type[Any]:
+    """Build a tqdm_class compatible with huggingface_hub 0.x and 2.x that streams live byte/file progress."""
+    from tqdm.auto import tqdm as base_auto_tqdm  # type: ignore
+
+    try:
+        from huggingface_hub.utils import tqdm as hf_base_tqdm  # type: ignore
+    except Exception:
+        hf_base_tqdm = base_auto_tqdm
+
+    state_lock = threading.Lock()
+    byte_bars: dict[int, tuple[int, int]] = {}
+    file_bars: dict[int, tuple[int, int]] = {}
+    started_at = time.monotonic()
+    last_emit = [0.0]
+
+    def _emit_progress(force: bool = False) -> None:
+        now = time.monotonic()
+        with state_lock:
+            if not force and (now - last_emit[0]) < 0.35:
+                return
+            total_bytes = sum(t for _, t in byte_bars.values() if t > 0)
+            done_bytes = sum(n for n, _ in byte_bars.values())
+            total_files = sum(t for _, t in file_bars.values() if t > 0)
+            done_files = sum(n for n, _ in file_bars.values())
+            last_emit[0] = now
+
+        elapsed = max(0.2, now - started_at)
+        if total_bytes > 0 and done_bytes > 0:
+            clamped_done = min(done_bytes, total_bytes)
+            ratio = clamped_done / total_bytes
+            pct = start_pct + int(round((end_pct - start_pct) * ratio))
+            speed = done_bytes / elapsed
+            _update_job(
+                job_id,
+                progress=min(end_pct, max(start_pct, pct)),
+                message=(
+                    f"正在从 {endpoint} 下载 {repo_id}："
+                    f"{_format_bytes(clamped_done)} / {_format_bytes(total_bytes)} "
+                    f"（{ratio * 100:.1f}%，{_format_bytes(int(speed))}/s）..."
+                ),
+            )
+        elif done_bytes > 0:
+            speed = done_bytes / elapsed
+            _update_job(
+                job_id,
+                progress=max(start_pct, start_pct + 4),
+                message=(
+                    f"正在从 {endpoint} 下载 {repo_id}："
+                    f"已接收 {_format_bytes(done_bytes)}（{_format_bytes(int(speed))}/s）..."
+                ),
+            )
+        elif total_files > 0 and done_files > 0:
+            ratio = min(1.0, done_files / total_files)
+            pct = start_pct + int(round((end_pct - start_pct) * ratio))
+            _update_job(
+                job_id,
+                progress=min(end_pct, max(start_pct, pct)),
+                message=f"正在从 {endpoint} 校验/同步 {repo_id}：已完成 {done_files}/{total_files} 个文件...",
+            )
+
+    class _JobProgressTqdm(hf_base_tqdm):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            bar_name = str(kwargs.pop("name", "") or "")
+            self._is_transfer_bar = bar_name == "huggingface_hub.snapshot_download.transfer"
+            self._is_byte_bar = (kwargs.get("unit") == "B") and not self._is_transfer_bar
+            self._is_file_bar = not self._is_byte_bar and not self._is_transfer_bar
+            kwargs["disable"] = False
+            kwargs["file"] = _NULL_TQDM_WRITER
+            # Call tqdm.auto.tqdm.__init__ directly so HF_HUB_DISABLE_PROGRESS_BARS never disables tracking
+            base_auto_tqdm.__init__(self, *args, **kwargs)
+            self._sync_bar_state(force=False)
+
+        def _sync_bar_state(self, force: bool = False) -> None:
+            if self._is_transfer_bar:
+                return
+            n_val = int(max(0, getattr(self, "n", 0) or 0))
+            t_val = int(max(0, getattr(self, "total", 0) or 0))
+            bar_id = id(self)
+            with state_lock:
+                if self._is_byte_bar:
+                    byte_bars[bar_id] = (n_val, t_val)
+                elif self._is_file_bar and t_val > 0:
+                    file_bars[bar_id] = (n_val, t_val)
+            _emit_progress(force=force)
+
+        def update(self, n: int | float | None = 1) -> bool | None:
+            res = super().update(n)
+            self._sync_bar_state(force=False)
+            return res
+
+        def refresh(self, *args: Any, **kwargs: Any) -> Any:
+            res = super().refresh(*args, **kwargs)
+            self._sync_bar_state(force=False)
+            return res
+
+        def close(self) -> None:
+            self._sync_bar_state(force=True)
+            super().close()
+
+    return _JobProgressTqdm
 
 
 def _is_network_or_ssl_error(exc: Exception) -> bool:
@@ -536,6 +686,16 @@ def start_model_download_job(
     tier_dir = get_tier_dir(tier)
     tier_meta = next(t for t in WHISPERX_MODEL_TIERS if t["id"] == tier)
 
+    # Reuse an active download job for the same tier to prevent duplicate concurrent downloads
+    with _JOBS_LOCK:
+        for existing in _JOBS.values():
+            if (
+                existing.get("type") == "download"
+                and existing.get("tier") == tier
+                and existing.get("status") in ("queued", "running")
+            ):
+                return str(existing["job_id"])
+
     job_id = f"dl_{uuid.uuid4().hex[:10]}"
     with _JOBS_LOCK:
         _JOBS[job_id] = {
@@ -554,13 +714,15 @@ def start_model_download_job(
     def _worker() -> None:
         resolved_endpoint = _normalize_hf_endpoint(hf_endpoint)
         try:
-            with _hf_endpoint_context(hf_endpoint) as active_endpoint:
+            # Always disable hf_xet during managed HTTP downloads so hf-mirror.com is honored
+            # reliably and byte-level progress streams directly via httpx/tqdm.
+            with _hf_endpoint_context(hf_endpoint, disable_xet=True) as active_endpoint:
                 resolved_endpoint = active_endpoint
                 _update_job(
                     job_id,
                     status="running",
-                    progress=10,
-                    message=f"正在从 {active_endpoint} 下载 {tier_meta['hf_repo']} 到 models/whisperx/{tier}/ ...",
+                    progress=8,
+                    message=f"正在连接 {active_endpoint} 获取 {tier_meta['hf_repo']} 文件清单...",
                 )
 
                 try:
@@ -570,8 +732,8 @@ def start_model_download_job(
                         "未检测到 huggingface_hub / whisperx 依赖，请先运行 scripts/setup_env.ps1 安装本地 WhisperX 环境。"
                     ) from exc
 
-                # Ensure huggingface_hub.constants.ENDPOINT is synced even if it was imported lazily above
-                _sync_hf_hub_endpoint(active_endpoint)
+                # Ensure huggingface_hub.constants.ENDPOINT & HF_HUB_DISABLE_XET are synced after lazy import
+                _sync_hf_hub_endpoint(active_endpoint, disable_xet=True)
 
                 endpoints_to_try = [active_endpoint]
                 if active_endpoint.lower() != _DEFAULT_HF_ENDPOINT:
@@ -582,23 +744,38 @@ def start_model_download_job(
                 for ep_idx, candidate_ep in enumerate(endpoints_to_try):
                     resolved_endpoint = candidate_ep
                     os.environ["HF_ENDPOINT"] = candidate_ep
-                    _sync_hf_hub_endpoint(candidate_ep)
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"
+                    _sync_hf_hub_endpoint(candidate_ep, disable_xet=True)
                     if ep_idx > 0:
                         _update_job(
                             job_id,
-                            progress=15,
-                            message=f"镜像源 {endpoints_to_try[0]} 不可用或发生重定向，自动切换官方源 {candidate_ep} 下载 {tier_meta['hf_repo']} ...",
+                            progress=12,
+                            message=f"镜像源 {endpoints_to_try[0]} 不可用或连接中断，自动切换官方源 {candidate_ep} 下载 {tier_meta['hf_repo']} ...",
+                        )
+                    else:
+                        _update_job(
+                            job_id,
+                            progress=10,
+                            message=f"正在从 {candidate_ep} 下载 {tier_meta['hf_repo']} 到 models/whisperx/{tier}/ ...",
                         )
 
                     max_attempts = 2 if ep_idx == len(endpoints_to_try) - 1 else 1
                     for attempt in range(1, max_attempts + 1):
                         try:
+                            progress_tqdm = _make_snapshot_tqdm_class(
+                                job_id=job_id,
+                                repo_id=tier_meta["hf_repo"],
+                                endpoint=candidate_ep,
+                                start_pct=12,
+                                end_pct=68,
+                            )
                             snapshot_download(
                                 repo_id=tier_meta["hf_repo"],
                                 local_dir=str(tier_dir),
                                 endpoint=candidate_ep,
                                 max_workers=2,
                                 etag_timeout=30,
+                                tqdm_class=progress_tqdm,
                             )
                             last_exc = None
                             working_endpoint = candidate_ep
@@ -608,7 +785,7 @@ def start_model_download_job(
                             if attempt < max_attempts and _is_network_or_ssl_error(exc):
                                 _update_job(
                                     job_id,
-                                    progress=18,
+                                    progress=15,
                                     message=f"网络连接波动，正在第 {attempt + 1}/{max_attempts} 次重试下载 {tier_meta['hf_repo']} ({candidate_ep}) ...",
                                 )
                                 time.sleep(2.0)
@@ -626,38 +803,83 @@ def start_model_download_job(
                 _update_job(
                     job_id,
                     progress=70,
-                    message=f"模型 {tier} 已下载到 models/whisperx/{tier}/。",
+                    message=f"模型 {tier} 权重已就绪（models/whisperx/{tier}/）。",
                 )
 
+                align_warning: str | None = None
                 if include_align_model:
+                    if is_align_model_ready() and _dir_size_bytes(ALIGN_MODEL_DIR) >= 10 * 1024 * 1024:
+                        _update_job(
+                            job_id,
+                            progress=95,
+                            message="英文 Wav2Vec2 对齐模型已就绪，跳过重复下载。",
+                        )
+                    else:
+                        _update_job(
+                            job_id,
+                            progress=74,
+                            message="正在下载英文 Wav2Vec2 对齐模型（约 360 MB）到 models/whisperx/align/ ...",
+                        )
+                        stop_align_watch = threading.Event()
+                        align_expected_bytes = 377_664_473
+
+                        def _watch_align_dir() -> None:
+                            start_ts = time.monotonic()
+                            base_size = _dir_size_bytes(ALIGN_MODEL_DIR)
+                            while not stop_align_watch.wait(0.5):
+                                cur_size = _dir_size_bytes(ALIGN_MODEL_DIR)
+                                if cur_size > base_size:
+                                    ratio = min(1.0, cur_size / align_expected_bytes)
+                                    pct = 75 + int(round(21 * ratio))
+                                    speed = max(0.0, (cur_size - base_size) / max(0.2, time.monotonic() - start_ts))
+                                    _update_job(
+                                        job_id,
+                                        progress=min(96, pct),
+                                        message=(
+                                            f"正在下载英文 Wav2Vec2 对齐模型："
+                                            f"{_format_bytes(cur_size)} / {_format_bytes(align_expected_bytes)} "
+                                            f"（{ratio * 100:.1f}%，{_format_bytes(int(speed))}/s）..."
+                                        ),
+                                    )
+
+                        watcher = threading.Thread(target=_watch_align_dir, daemon=True)
+                        watcher.start()
+                        try:
+                            import torch  # type: ignore
+                            _patch_torchaudio_compat()
+                            import whisperx  # type: ignore
+
+                            _sync_hf_hub_endpoint(working_endpoint, disable_xet=True)
+                            device = "cuda" if torch.cuda.is_available() else "cpu"
+                            whisperx.load_align_model(
+                                language_code="en",
+                                device=device,
+                                model_dir=str(ALIGN_MODEL_DIR),
+                            )
+                        except ImportError:
+                            # Allow CTranslate2 weight download even if whisperx isn't installed yet
+                            pass
+                        except Exception as align_exc:
+                            align_warning = f"主模型 {tier} 已下载完成，但 Wav2Vec2 对齐模型准备失败（可稍后重试或首次对齐时自动下载）：{align_exc}"
+                        finally:
+                            stop_align_watch.set()
+
+                if align_warning:
                     _update_job(
                         job_id,
-                        progress=75,
-                        message="正在准备英文 Wav2Vec2 对齐模型到 models/whisperx/align/ ...",
+                        status="completed",
+                        progress=100,
+                        message=align_warning,
+                        result={"tier": tier, "folder_path": str(tier_dir), "align_warning": align_warning},
                     )
-                    try:
-                        import torch  # type: ignore
-                        _patch_torchaudio_compat()
-                        import whisperx  # type: ignore
-
-                        _sync_hf_hub_endpoint(working_endpoint)
-                        device = "cuda" if torch.cuda.is_available() else "cpu"
-                        whisperx.load_align_model(
-                            language_code="en",
-                            device=device,
-                            model_dir=str(ALIGN_MODEL_DIR),
-                        )
-                    except ImportError:
-                        # Allow CTranslate2 weight download even if whisperx isn't installed yet
-                        pass
-
-                _update_job(
-                    job_id,
-                    status="completed",
-                    progress=100,
-                    message=f"WhisperX {tier} 本地部署完成！保存路径：{tier_dir}",
-                    result={"tier": tier, "folder_path": str(tier_dir)},
-                )
+                else:
+                    _update_job(
+                        job_id,
+                        status="completed",
+                        progress=100,
+                        message=f"WhisperX {tier} 本地部署完成！保存路径：{tier_dir}",
+                        result={"tier": tier, "folder_path": str(tier_dir)},
+                    )
         except Exception as exc:
             err_msg = _format_hf_download_error(exc, resolved_endpoint)
             _update_job(
@@ -698,154 +920,150 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
 
     def _worker() -> None:
         resolved_endpoint = _normalize_hf_endpoint(cfg.hf_endpoint)
-        old_hf_endpoint = os.environ.get("HF_ENDPOINT")
-        hf_constants = sys.modules.get("huggingface_hub.constants")
-        old_hf_const = getattr(hf_constants, "ENDPOINT", None) if hf_constants is not None else None
         try:
-            os.environ["HF_ENDPOINT"] = resolved_endpoint
-            _sync_hf_hub_endpoint(resolved_endpoint)
+            with _hf_endpoint_context(cfg.hf_endpoint, disable_xet=True) as active_ep:
+                resolved_endpoint = active_ep
+                try:
+                    import torch  # type: ignore
+                    _patch_torchaudio_compat()
+                    import whisperx  # type: ignore
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "当前 Python 环境尚未安装 whisperx。请先在项目目录运行 scripts\\setup_env.ps1 完成本地 WhisperX 环境安装。"
+                    ) from exc
 
-            try:
-                import torch  # type: ignore
-                _patch_torchaudio_compat()
-                import whisperx  # type: ignore
-            except ImportError as exc:
-                raise RuntimeError(
-                    "当前 Python 环境尚未安装 whisperx。请先在项目目录运行 scripts\\setup_env.ps1 完成本地 WhisperX 环境安装。"
-                ) from exc
+                _sync_hf_hub_endpoint(resolved_endpoint, disable_xet=True)
 
-            _sync_hf_hub_endpoint(resolved_endpoint)
-
-            device, compute_type = _resolve_device_and_compute(cfg)
-            _update_job(
-                job_id,
-                status="running",
-                progress=8,
-                message=f"正在通过 FFmpeg 加载音频（设备：{device.upper()}，精度：{compute_type}）...",
-            )
-
-            audio = whisperx.load_audio(str(media_path))
-            total_duration = float(len(audio)) / 16000.0 if len(audio) > 0 else (get_media_duration_seconds(media_path) or 0.0)
-
-            local_model_dir = find_local_ct2_model_dir(tier_dir)
-            model_arg = str(local_model_dir) if local_model_dir else cfg.model_tier
-            source_note = f"本地目录 models/whisperx/{cfg.model_tier}/" if local_model_dir else f"下载至 models/whisperx/{cfg.model_tier}/"
-
-            _update_job(
-                job_id,
-                progress=20,
-                message=f"正在加载 WhisperX [{cfg.model_tier}] 模型（{source_note}）...",
-            )
-            asr_model = whisperx.load_model(
-                model_arg,
-                device=device,
-                compute_type=compute_type,
-                download_root=str(tier_dir),
-                language="en",
-            )
-
-            _update_job(
-                job_id,
-                progress=40,
-                message=f"正在使用 WhisperX [{cfg.model_tier}] 识别音频时间轴（音频时长 {total_duration:.1f}s）...",
-            )
-            asr_result = asr_model.transcribe(audio, batch_size=cfg.batch_size, language="en")
-
-            _update_job(
-                job_id,
-                progress=65,
-                message="正在加载英文 Wav2Vec2 对齐模型（models/whisperx/align/）进行词级时间戳精确对齐...",
-            )
-            align_model, align_metadata = whisperx.load_align_model(
-                language_code="en",
-                device=device,
-                model_dir=str(ALIGN_MODEL_DIR),
-            )
-            aligned_asr = whisperx.align(
-                asr_result["segments"],
-                align_model,
-                align_metadata,
-                audio,
-                device,
-                return_char_alignments=False,
-            )
-
-            # Collect all aligned words from WhisperX
-            all_words: list[dict[str, Any]] = []
-            for seg in aligned_asr.get("segments", []):
-                for w in seg.get("words", []):
-                    all_words.append(w)
-
-            _update_job(
-                job_id,
-                progress=82,
-                message=f"正在将 {len(all_words)} 个词级时间戳映射到第三步的 {len(clean_lines)} 条英文断句...",
-            )
-            cues = map_lines_to_word_timestamps(clean_lines, all_words, total_duration)
-
-            # Optional 2nd-pass wav2vec2 refinement directly on the exact Step-3 segmented lines
-            if cfg.refine_with_wav2vec2 and cues:
+                device, compute_type = _resolve_device_and_compute(cfg)
                 _update_job(
                     job_id,
-                    progress=90,
-                    message="正在使用 Wav2Vec2 对第三步精确文本执行二次边界精修...",
+                    status="running",
+                    progress=8,
+                    message=f"正在通过 FFmpeg 加载音频（设备：{device.upper()}，精度：{compute_type}）...",
                 )
-                try:
-                    coarse_segments = [
-                        {
-                            "text": c["en"],
-                            "start": max(0.0, c["start"] - 0.15),
-                            "end": min(total_duration, c["end"] + 0.15) if total_duration > 0 else c["end"] + 0.15,
-                        }
-                        for c in cues
-                    ]
-                    refined = whisperx.align(
-                        coarse_segments,
-                        align_model,
-                        align_metadata,
-                        audio,
-                        device,
-                        return_char_alignments=False,
+
+                audio = whisperx.load_audio(str(media_path))
+                total_duration = float(len(audio)) / 16000.0 if len(audio) > 0 else (get_media_duration_seconds(media_path) or 0.0)
+
+                local_model_dir = find_local_ct2_model_dir(tier_dir)
+                model_arg = str(local_model_dir) if local_model_dir else cfg.model_tier
+                source_note = f"本地目录 models/whisperx/{cfg.model_tier}/" if local_model_dir else f"下载至 models/whisperx/{cfg.model_tier}/"
+
+                _update_job(
+                    job_id,
+                    progress=20,
+                    message=f"正在加载 WhisperX [{cfg.model_tier}] 模型（{source_note}）...",
+                )
+                asr_model = whisperx.load_model(
+                    model_arg,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=str(tier_dir),
+                    language="en",
+                )
+
+                _update_job(
+                    job_id,
+                    progress=40,
+                    message=f"正在使用 WhisperX [{cfg.model_tier}] 识别音频时间轴（音频时长 {total_duration:.1f}s）...",
+                )
+                asr_result = asr_model.transcribe(audio, batch_size=cfg.batch_size, language="en")
+
+                _update_job(
+                    job_id,
+                    progress=65,
+                    message="正在加载英文 Wav2Vec2 对齐模型（models/whisperx/align/）进行词级时间戳精确对齐...",
+                )
+                align_model, align_metadata = whisperx.load_align_model(
+                    language_code="en",
+                    device=device,
+                    model_dir=str(ALIGN_MODEL_DIR),
+                )
+                aligned_asr = whisperx.align(
+                    asr_result["segments"],
+                    align_model,
+                    align_metadata,
+                    audio,
+                    device,
+                    return_char_alignments=False,
+                )
+
+                # Collect all aligned words from WhisperX
+                all_words: list[dict[str, Any]] = []
+                for seg in aligned_asr.get("segments", []):
+                    for w in seg.get("words", []):
+                        all_words.append(w)
+
+                _update_job(
+                    job_id,
+                    progress=82,
+                    message=f"正在将 {len(all_words)} 个词级时间戳映射到第三步的 {len(clean_lines)} 条英文断句...",
+                )
+                cues = map_lines_to_word_timestamps(clean_lines, all_words, total_duration)
+
+                # Optional 2nd-pass wav2vec2 refinement directly on the exact Step-3 segmented lines
+                if cfg.refine_with_wav2vec2 and cues:
+                    _update_job(
+                        job_id,
+                        progress=90,
+                        message="正在使用 Wav2Vec2 对第三步精确文本执行二次边界精修...",
                     )
-                    refined_segs = refined.get("segments", [])
-                    if len(refined_segs) == len(cues):
-                        prev_end = 0.0
-                        for idx, rseg in enumerate(refined_segs):
-                            r_start = rseg.get("start")
-                            r_end = rseg.get("end")
-                            if r_start is not None and r_end is not None and float(r_end) > float(r_start):
-                                st = max(prev_end, float(r_start))
-                                ed = max(st + 0.2, float(r_end))
-                                cues[idx]["start"] = round(st, 3)
-                                cues[idx]["end"] = round(ed, 3)
-                            prev_end = cues[idx]["end"]
-                except Exception:
-                    # Keep 1st-pass DP aligned timestamps if 2nd-pass hits edge cases
-                    pass
+                    try:
+                        coarse_segments = [
+                            {
+                                "text": c["en"],
+                                "start": max(0.0, c["start"] - 0.15),
+                                "end": min(total_duration, c["end"] + 0.15) if total_duration > 0 else c["end"] + 0.15,
+                            }
+                            for c in cues
+                        ]
+                        refined = whisperx.align(
+                            coarse_segments,
+                            align_model,
+                            align_metadata,
+                            audio,
+                            device,
+                            return_char_alignments=False,
+                        )
+                        refined_segs = refined.get("segments", [])
+                        if len(refined_segs) == len(cues):
+                            prev_end = 0.0
+                            for idx, rseg in enumerate(refined_segs):
+                                r_start = rseg.get("start")
+                                r_end = rseg.get("end")
+                                if r_start is not None and r_end is not None and float(r_end) > float(r_start):
+                                    st = max(prev_end, float(r_start))
+                                    ed = max(st + 0.2, float(r_end))
+                                    cues[idx]["start"] = round(st, 3)
+                                    cues[idx]["end"] = round(ed, 3)
+                                prev_end = cues[idx]["end"]
+                    except Exception:
+                        # Keep 1st-pass DP aligned timestamps if 2nd-pass hits edge cases
+                        pass
 
-            # Release GPU/RAM promptly
-            del asr_model
-            del align_model
-            if device == "cuda":
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                # Release GPU/RAM promptly
+                del asr_model
+                del align_model
+                if device == "cuda":
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
 
-            _update_job(
-                job_id,
-                status="completed",
-                progress=100,
-                message=f"对齐完成！共生成 {len(cues)} 条精确英文字幕（模型：{cfg.model_tier}，设备：{device.upper()}）。",
-                result={
-                    "cues": cues,
-                    "duration": round(total_duration, 3),
-                    "aligned_word_count": len(all_words),
-                    "device": device,
-                    "compute_type": compute_type,
-                    "model_tier": cfg.model_tier,
-                },
-            )
+                _update_job(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    message=f"对齐完成！共生成 {len(cues)} 条精确英文字幕（模型：{cfg.model_tier}，设备：{device.upper()}）。",
+                    result={
+                        "cues": cues,
+                        "duration": round(total_duration, 3),
+                        "aligned_word_count": len(all_words),
+                        "device": device,
+                        "compute_type": compute_type,
+                        "model_tier": cfg.model_tier,
+                    },
+                )
         except Exception as exc:
             err_msg = _format_hf_download_error(exc, resolved_endpoint)
             _update_job(
@@ -854,12 +1072,6 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
                 error=err_msg,
                 message=f"WhisperX 对齐失败：{err_msg}",
             )
-        finally:
-            if old_hf_endpoint is None:
-                os.environ.pop("HF_ENDPOINT", None)
-            else:
-                os.environ["HF_ENDPOINT"] = old_hf_endpoint
-            _sync_hf_hub_endpoint(old_hf_const or old_hf_endpoint or _DEFAULT_HF_ENDPOINT)
 
     threading.Thread(target=_worker, daemon=True).start()
     return job_id

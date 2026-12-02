@@ -55,6 +55,9 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
       if (data.active_install_job && (data.active_install_job.status === 'queued' || data.active_install_job.status === 'running')) {
         setInstallJob(data.active_install_job);
       }
+      if (data.active_download_job && (data.active_download_job.status === 'queued' || data.active_download_job.status === 'running')) {
+        setActiveJob(data.active_download_job);
+      }
       onStatusRefreshed?.(data.env, data.tiers);
     } catch (err: any) {
       setErrorMsg(err.message || '刷新模型目录状态失败');
@@ -70,39 +73,55 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
     }
   }, [open, config]);
 
-  // Poll active download job
+  // Poll active download job (with transient error retries instead of silently freezing)
   useEffect(() => {
     if (!activeJob || activeJob.status === 'completed' || activeJob.status === 'failed') return;
+    let consecutiveErrors = 0;
     const timer = window.setInterval(async () => {
       try {
         const updated = await getJobStatus(activeJob.job_id);
+        consecutiveErrors = 0;
         setActiveJob(updated);
         if (updated.status === 'completed' || updated.status === 'failed') {
           window.clearInterval(timer);
           refreshStatus();
         }
-      } catch {
-        window.clearInterval(timer);
+      } catch (err: any) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          window.clearInterval(timer);
+          setErrorMsg(
+            `轮询模型下载进度连续失败（${err?.message || '与后端连接中断'}），请点击右上角「刷新状态」检查实际状态。`,
+          );
+        }
       }
-    }, 1200);
+    }, 800);
     return () => window.clearInterval(timer);
   }, [activeJob?.job_id, activeJob?.status]);
 
   // Poll active env install job
   useEffect(() => {
     if (!installJob || installJob.status === 'completed' || installJob.status === 'failed') return;
+    let consecutiveErrors = 0;
     const timer = window.setInterval(async () => {
       try {
         const updated = await getJobStatus(installJob.job_id);
+        consecutiveErrors = 0;
         setInstallJob(updated);
         if (updated.status === 'completed' || updated.status === 'failed') {
           window.clearInterval(timer);
           refreshStatus();
         }
-      } catch {
-        window.clearInterval(timer);
+      } catch (err: any) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          window.clearInterval(timer);
+          setErrorMsg(
+            `轮询环境安装进度连续失败（${err?.message || '与后端连接中断'}），请点击右上角「刷新状态」检查实际状态。`,
+          );
+        }
       }
-    }, 1200);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [installJob?.job_id, installJob?.status]);
 

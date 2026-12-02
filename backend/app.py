@@ -52,6 +52,7 @@ from .srt_utils import build_srt
 from .text_cleaner import clean_english_transcript
 from .whisperx_service import (
     check_runtime_environment,
+    get_active_download_job,
     get_active_install_job,
     get_job,
     get_media_duration_seconds,
@@ -332,6 +333,7 @@ async def api_whisperx_status() -> dict[str, Any]:
         "env": check_runtime_environment(),
         "tiers": list_model_tiers(),
         "active_install_job": get_active_install_job(),
+        "active_download_job": get_active_download_job(),
     }
 
 
