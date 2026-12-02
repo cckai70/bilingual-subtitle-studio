@@ -436,7 +436,6 @@ def _hf_endpoint_context(hf_endpoint: str) -> Iterator[str]:
 
 
 def _is_network_or_ssl_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
     keywords = (
         "unexpected_eof",
         "ssl",
@@ -448,8 +447,20 @@ def _is_network_or_ssl_error(exc: Exception) -> bool:
         "connection reset",
         "eof occurred",
         "cannot find the appropriate snapshot folder",
+        "cannot find the requested files in the local cache",
+        "distant resource does not seem to be on huggingface.co",
+        "filemetadataerror",
+        "localentrynotfounderror",
     )
-    return any(k in msg for k in keywords)
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        text = f"{type(cur).__name__}: {cur}".lower()
+        if any(k in text for k in keywords):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _patch_torchaudio_compat() -> None:
@@ -553,28 +564,50 @@ def start_model_download_job(
                 # Ensure huggingface_hub.constants.ENDPOINT is synced even if it was imported lazily above
                 _sync_hf_hub_endpoint(active_endpoint)
 
-                max_attempts = 2
+                endpoints_to_try = [active_endpoint]
+                if active_endpoint.lower() != _DEFAULT_HF_ENDPOINT:
+                    endpoints_to_try.append(_DEFAULT_HF_ENDPOINT)
+
                 last_exc: Exception | None = None
-                for attempt in range(1, max_attempts + 1):
-                    try:
-                        snapshot_download(
-                            repo_id=tier_meta["hf_repo"],
-                            local_dir=str(tier_dir),
-                            endpoint=active_endpoint,
+                working_endpoint = active_endpoint
+                for ep_idx, candidate_ep in enumerate(endpoints_to_try):
+                    resolved_endpoint = candidate_ep
+                    os.environ["HF_ENDPOINT"] = candidate_ep
+                    _sync_hf_hub_endpoint(candidate_ep)
+                    if ep_idx > 0:
+                        _update_job(
+                            job_id,
+                            progress=15,
+                            message=f"镜像源 {endpoints_to_try[0]} 不可用或发生重定向，自动切换官方源 {candidate_ep} 下载 {tier_meta['hf_repo']} ...",
                         )
-                        last_exc = None
-                        break
-                    except Exception as exc:
-                        last_exc = exc
-                        if attempt < max_attempts and _is_network_or_ssl_error(exc):
-                            _update_job(
-                                job_id,
-                                progress=12,
-                                message=f"网络连接波动，正在第 {attempt + 1}/{max_attempts} 次重试下载 {tier_meta['hf_repo']} ({active_endpoint}) ...",
+
+                    max_attempts = 2 if ep_idx == len(endpoints_to_try) - 1 else 1
+                    for attempt in range(1, max_attempts + 1):
+                        try:
+                            snapshot_download(
+                                repo_id=tier_meta["hf_repo"],
+                                local_dir=str(tier_dir),
+                                endpoint=candidate_ep,
                             )
-                            time.sleep(2.0)
-                            continue
-                        raise
+                            last_exc = None
+                            working_endpoint = candidate_ep
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if attempt < max_attempts and _is_network_or_ssl_error(exc):
+                                _update_job(
+                                    job_id,
+                                    progress=18,
+                                    message=f"网络连接波动，正在第 {attempt + 1}/{max_attempts} 次重试下载 {tier_meta['hf_repo']} ({candidate_ep}) ...",
+                                )
+                                time.sleep(2.0)
+                                continue
+                            break
+
+                    if last_exc is None:
+                        break
+                    if not _is_network_or_ssl_error(last_exc):
+                        break
 
                 if last_exc is not None:
                     raise last_exc
@@ -596,7 +629,7 @@ def start_model_download_job(
                         _patch_torchaudio_compat()
                         import whisperx  # type: ignore
 
-                        _sync_hf_hub_endpoint(active_endpoint)
+                        _sync_hf_hub_endpoint(working_endpoint)
                         device = "cuda" if torch.cuda.is_available() else "cpu"
                         whisperx.load_align_model(
                             language_code="en",
