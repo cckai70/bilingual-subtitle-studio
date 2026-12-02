@@ -1,0 +1,848 @@
+from __future__ import annotations
+
+import difflib
+import importlib
+import importlib.metadata
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .config import ALIGN_MODEL_DIR, MODELS_ROOT, PROJECT_ROOT, WHISPERX_MODEL_TIERS, ensure_directories, get_tier_dir
+from .models_schema import WhisperXConfig
+
+
+# In-memory background job registry for alignment & model downloads
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def _update_job(job_id: str, **kwargs: Any) -> None:
+    with _JOBS_LOCK:
+        if job_id in _JOBS:
+            _JOBS[job_id].update(kwargs)
+            _JOBS[job_id]["updated_at"] = time.time()
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        return dict(job) if job else None
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _format_bytes(num: int) -> str:
+    if num <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.1f} {unit}" if unit != "B" else f"{num} B"
+        num /= 1024
+    return f"{num:.1f} GB"
+
+
+def find_local_ct2_model_dir(tier_dir: Path) -> Path | None:
+    """Detect if a CTranslate2 Whisper model (model.bin) exists inside tier_dir."""
+    if not tier_dir.exists():
+        return None
+    if (tier_dir / "model.bin").is_file():
+        return tier_dir
+    for candidate in tier_dir.rglob("model.bin"):
+        if candidate.is_file():
+            return candidate.parent
+    return None
+
+
+def is_align_model_ready() -> bool:
+    if not ALIGN_MODEL_DIR.exists():
+        return False
+    for ext in ("*.pth", "*.pt", "*.bin", "*.safetensors"):
+        if any(ALIGN_MODEL_DIR.rglob(ext)):
+            return True
+    return False
+
+
+def get_active_install_job() -> dict[str, Any] | None:
+    with _JOBS_LOCK:
+        candidates = [j for j in _JOBS.values() if j.get("type") == "install_env"]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x.get("created_at", 0), reverse=True)
+        return dict(candidates[0])
+
+
+def _detect_nvidia_gpu() -> bool:
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False
+    try:
+        res = subprocess.run([nvidia_smi, "-L"], capture_output=True, text=True, timeout=5)
+        return res.returncode == 0 and "GPU" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def check_runtime_environment() -> dict[str, Any]:
+    """
+    Inspect local Python environment for WhisperX, PyTorch, CUDA, and FFmpeg.
+    Uses importlib.metadata instead of importing torch/whisperx eagerly, so Windows
+    DLL files in site-packages are never locked while pip is installing or upgrading.
+    """
+    importlib.invalidate_caches()
+    ffmpeg_path = shutil.which("ffmpeg")
+    whisperx_installed = False
+    whisperx_version = None
+    torch_installed = False
+    torch_version = None
+    cuda_available = False
+    cuda_device_name = None
+
+    try:
+        torch_version = importlib.metadata.version("torch")
+        torch_installed = True
+    except importlib.metadata.PackageNotFoundError:
+        torch_installed = False
+
+    try:
+        whisperx_version = importlib.metadata.version("whisperx")
+        whisperx_installed = True
+    except importlib.metadata.PackageNotFoundError:
+        whisperx_installed = False
+
+    nvidia_gpu_detected = _detect_nvidia_gpu()
+
+    # Only query torch.cuda if torch is already loaded in-process (never trigger DLL load during status check)
+    if "torch" in sys.modules:
+        try:
+            torch_mod = sys.modules["torch"]
+            cuda_available = bool(torch_mod.cuda.is_available())
+            if cuda_available:
+                cuda_device_name = torch_mod.cuda.get_device_name(0)
+        except Exception:
+            pass
+    elif torch_installed and nvidia_gpu_detected and torch_version and "+cu" in torch_version:
+        cuda_available = True
+
+    return {
+        "whisperx_installed": whisperx_installed,
+        "whisperx_version": whisperx_version,
+        "torch_installed": torch_installed,
+        "torch_version": torch_version,
+        "cuda_available": cuda_available,
+        "cuda_device_name": cuda_device_name,
+        "nvidia_gpu_detected": cuda_available or nvidia_gpu_detected,
+        "ffmpeg_available": bool(ffmpeg_path),
+        "ffmpeg_path": ffmpeg_path,
+        "models_root": str(MODELS_ROOT),
+        "align_dir": str(ALIGN_MODEL_DIR),
+        "align_model_ready": is_align_model_ready(),
+        "align_dir_size": _format_bytes(_dir_size_bytes(ALIGN_MODEL_DIR)),
+    }
+
+
+def list_model_tiers() -> list[dict[str, Any]]:
+    ensure_directories()
+    result: list[dict[str, Any]] = []
+    for meta in WHISPERX_MODEL_TIERS:
+        tier_dir = get_tier_dir(meta["id"])
+        local_model_path = find_local_ct2_model_dir(tier_dir)
+        size_bytes = _dir_size_bytes(tier_dir)
+        result.append(
+            {
+                **meta,
+                "folder_path": str(tier_dir),
+                "ready": local_model_path is not None,
+                "local_model_path": str(local_model_path) if local_model_path else None,
+                "size_bytes": size_bytes,
+                "size_display": _format_bytes(size_bytes),
+            }
+        )
+    return result
+
+
+def get_media_duration_seconds(media_path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        ).strip()
+        return float(out)
+    except Exception:
+        return None
+
+
+def _resolve_device_and_compute(cfg: WhisperXConfig) -> tuple[str, str]:
+    import torch  # type: ignore
+
+    if cfg.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = cfg.device
+        if device == "cuda" and not torch.cuda.is_available():
+            device = "cpu"
+
+    if cfg.compute_type == "auto":
+        compute_type = "float16" if device == "cuda" else "int8"
+    else:
+        compute_type = cfg.compute_type
+        if device == "cpu" and compute_type == "float16":
+            compute_type = "int8"
+
+    return device, compute_type
+
+
+def _norm_token(word: str) -> str:
+    return re.sub(r"[^a-z0-9']", "", word.lower())
+
+
+def _tokenize_line_words(line: str) -> list[str]:
+    return [t for t in (_norm_token(w) for w in re.findall(r"[A-Za-z0-9']+", line)) if t]
+
+
+def map_lines_to_word_timestamps(
+    lines: list[str],
+    aligned_words: list[dict[str, Any]],
+    total_duration: float,
+) -> list[dict[str, Any]]:
+    """
+    Map Step-3 segmented English lines onto WhisperX word-level timestamps using
+    SequenceMatcher DP alignment + monotonic interpolation, preserving exact cue count.
+    """
+    # 1. Clean & interpolate any WhisperX words missing timestamps
+    clean_wx: list[dict[str, Any]] = []
+    for w in aligned_words:
+        tok = _norm_token(str(w.get("word", "")))
+        if not tok:
+            continue
+        start = w.get("start")
+        end = w.get("end")
+        clean_wx.append(
+            {
+                "tok": tok,
+                "start": float(start) if start is not None else None,
+                "end": float(end) if end is not None else None,
+            }
+        )
+
+    # Fill missing start/end in WhisperX words
+    for i, item in enumerate(clean_wx):
+        if item["start"] is None or item["end"] is None:
+            prev_end = None
+            for p in range(i - 1, -1, -1):
+                if clean_wx[p]["end"] is not None:
+                    prev_end = clean_wx[p]["end"]
+                    break
+            next_start = None
+            for n in range(i + 1, len(clean_wx)):
+                if clean_wx[n]["start"] is not None:
+                    next_start = clean_wx[n]["start"]
+                    break
+            lo = prev_end if prev_end is not None else 0.0
+            hi = next_start if next_start is not None else max(lo + 0.25, total_duration)
+            item["start"] = lo
+            item["end"] = max(lo + 0.05, min(hi, lo + 0.35))
+
+    # 2. Flatten Step-3 lines into tokens
+    line_tokens: list[list[str]] = [_tokenize_line_words(line) for line in lines]
+    flat_target: list[str] = []
+    line_spans: list[tuple[int, int]] = []
+    for toks in line_tokens:
+        s_idx = len(flat_target)
+        flat_target.extend(toks)
+        line_spans.append((s_idx, len(flat_target)))
+
+    # Fallback if WhisperX returned no aligned words or target has no words
+    if not clean_wx or not flat_target:
+        dur = max(total_duration, len(lines) * 2.0)
+        weights = [max(len(line), 1) for line in lines]
+        total_w = sum(weights)
+        cues: list[dict[str, Any]] = []
+        cursor = 0.0
+        for idx, (line, w) in enumerate(zip(lines, weights), start=1):
+            span = dur * (w / total_w)
+            cues.append(
+                {
+                    "index": idx,
+                    "start": round(cursor, 3),
+                    "end": round(cursor + span, 3),
+                    "en": line.strip(),
+                    "zh": "",
+                }
+            )
+            cursor += span
+        return cues
+
+    wx_tokens = [w["tok"] for w in clean_wx]
+    matcher = difflib.SequenceMatcher(None, flat_target, wx_tokens, autojunk=False)
+
+    # Anchor matched tokens directly to WhisperX word timestamps
+    tok_starts: list[float | None] = [None] * len(flat_target)
+    tok_ends: list[float | None] = [None] * len(flat_target)
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                tok_starts[i1 + offset] = clean_wx[j1 + offset]["start"]
+                tok_ends[i1 + offset] = clean_wx[j1 + offset]["end"]
+        elif tag == "replace" and (i2 - i1) > 0 and (j2 - j1) > 0:
+            # Distribute replacement span evenly across the corresponding audio segment
+            seg_start = clean_wx[j1]["start"]
+            seg_end = clean_wx[j2 - 1]["end"]
+            count = i2 - i1
+            step = max(0.02, (seg_end - seg_start) / count)
+            for offset in range(count):
+                tok_starts[i1 + offset] = seg_start + offset * step
+                tok_ends[i1 + offset] = min(seg_end, seg_start + (offset + 1) * step)
+
+    # Interpolate any remaining unmatched target tokens between nearest anchors
+    n_toks = len(flat_target)
+    i = 0
+    while i < n_toks:
+        if tok_starts[i] is not None:
+            i += 1
+            continue
+        run_start = i
+        while i < n_toks and tok_starts[i] is None:
+            i += 1
+        run_end = i  # exclusive
+
+        left_time = tok_ends[run_start - 1] if run_start > 0 and tok_ends[run_start - 1] is not None else 0.0
+        right_time = (
+            tok_starts[run_end]
+            if run_end < n_toks and tok_starts[run_end] is not None
+            else max(left_time + 0.3 * (run_end - run_start), total_duration)
+        )
+        if right_time <= left_time:
+            right_time = left_time + 0.25 * (run_end - run_start)
+        step = (right_time - left_time) / (run_end - run_start)
+        for k in range(run_start, run_end):
+            tok_starts[k] = left_time + (k - run_start) * step
+            tok_ends[k] = left_time + (k - run_start + 1) * step
+
+    # Build per-line cues from first/last token timestamps
+    raw_cues: list[dict[str, Any]] = []
+    last_end = 0.0
+    for line_idx, (line, (s_idx, e_idx)) in enumerate(zip(lines, line_spans), start=1):
+        if s_idx < e_idx:
+            st = float(tok_starts[s_idx] or last_end)
+            ed = float(tok_ends[e_idx - 1] or (st + 1.0))
+        else:
+            st = last_end
+            ed = min(total_duration, st + 1.2)
+        if st < last_end:
+            st = last_end
+        if ed <= st + 0.15:
+            ed = st + 0.4
+        if total_duration > 0:
+            ed = min(ed, total_duration)
+            if ed <= st:
+                st = max(0.0, ed - 0.2)
+        last_end = ed
+        raw_cues.append(
+            {
+                "index": line_idx,
+                "start": round(st, 3),
+                "end": round(ed, 3),
+                "en": line.strip(),
+                "zh": "",
+            }
+        )
+
+    # Final non-overlap & natural readability pass
+    for idx in range(len(raw_cues)):
+        if idx > 0 and raw_cues[idx]["start"] < raw_cues[idx - 1]["end"]:
+            mid = round((raw_cues[idx - 1]["end"] + raw_cues[idx]["start"]) / 2.0, 3)
+            raw_cues[idx - 1]["end"] = max(raw_cues[idx - 1]["start"] + 0.15, mid)
+            raw_cues[idx]["start"] = raw_cues[idx - 1]["end"]
+        if raw_cues[idx]["end"] <= raw_cues[idx]["start"] + 0.15:
+            raw_cues[idx]["end"] = round(raw_cues[idx]["start"] + 0.35, 3)
+
+    return raw_cues
+
+
+def start_model_download_job(
+    tier: str,
+    hf_endpoint: str = "https://hf-mirror.com",
+    include_align_model: bool = True,
+) -> str:
+    """Spawn a background job to download a WhisperX tier into models/whisperx/<tier>/."""
+    ensure_directories()
+    tier_dir = get_tier_dir(tier)
+    tier_meta = next(t for t in WHISPERX_MODEL_TIERS if t["id"] == tier)
+
+    job_id = f"dl_{uuid.uuid4().hex[:10]}"
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "type": "download",
+            "tier": tier,
+            "status": "queued",
+            "progress": 0,
+            "message": f"准备下载 WhisperX {tier} 模型至 {tier_dir} ...",
+            "error": None,
+            "result": None,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+
+    def _worker() -> None:
+        old_hf_endpoint = os.environ.get("HF_ENDPOINT")
+        try:
+            if hf_endpoint.strip():
+                os.environ["HF_ENDPOINT"] = hf_endpoint.strip().rstrip("/")
+
+            _update_job(
+                job_id,
+                status="running",
+                progress=10,
+                message=f"正在下载 {tier_meta['hf_repo']} 到 models/whisperx/{tier}/ ...",
+            )
+
+            try:
+                from huggingface_hub import snapshot_download  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未检测到 huggingface_hub / whisperx 依赖，请先运行 scripts/setup_env.ps1 安装本地 WhisperX 环境。"
+                ) from exc
+
+            snapshot_download(
+                repo_id=tier_meta["hf_repo"],
+                local_dir=str(tier_dir),
+            )
+
+            _update_job(
+                job_id,
+                progress=70,
+                message=f"模型 {tier} 已下载到 models/whisperx/{tier}/。",
+            )
+
+            if include_align_model:
+                _update_job(
+                    job_id,
+                    progress=75,
+                    message="正在准备英文 Wav2Vec2 对齐模型到 models/whisperx/align/ ...",
+                )
+                try:
+                    import torch  # type: ignore
+                    import whisperx  # type: ignore
+
+                    device = "cuda" if torch.cuda.is_available() else "cpu"
+                    whisperx.load_align_model(
+                        language_code="en",
+                        device=device,
+                        model_dir=str(ALIGN_MODEL_DIR),
+                    )
+                except ImportError:
+                    # Allow CTranslate2 weight download even if whisperx isn't installed yet
+                    pass
+
+            _update_job(
+                job_id,
+                status="completed",
+                progress=100,
+                message=f"WhisperX {tier} 本地部署完成！保存路径：{tier_dir}",
+                result={"tier": tier, "folder_path": str(tier_dir)},
+            )
+        except Exception as exc:
+            _update_job(
+                job_id,
+                status="failed",
+                error=str(exc),
+                message=f"下载失败：{exc}",
+            )
+        finally:
+            if old_hf_endpoint is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = old_hf_endpoint
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig) -> str:
+    """Spawn a background WhisperX alignment job that converts Step-3 English lines into an SRT."""
+    ensure_directories()
+    tier_dir = get_tier_dir(cfg.model_tier)
+    clean_lines = [ln.strip() for ln in lines if ln.strip()]
+    if not clean_lines:
+        raise ValueError("断句列表为空，请先完成第三步英文断句。")
+    if not media_path.exists():
+        raise ValueError("找不到已上传的媒体文件，请重新上传 MP4/MP3。")
+
+    job_id = f"align_{uuid.uuid4().hex[:10]}"
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "type": "align",
+            "tier": cfg.model_tier,
+            "status": "queued",
+            "progress": 0,
+            "message": "任务已创建，正在检查本地 WhisperX 环境...",
+            "error": None,
+            "result": None,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+
+    def _worker() -> None:
+        old_hf_endpoint = os.environ.get("HF_ENDPOINT")
+        try:
+            if cfg.hf_endpoint.strip():
+                os.environ["HF_ENDPOINT"] = cfg.hf_endpoint.strip().rstrip("/")
+
+            try:
+                import torch  # type: ignore
+                import whisperx  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "当前 Python 环境尚未安装 whisperx。请先在项目目录运行 scripts\\setup_env.ps1 完成本地 WhisperX 环境安装。"
+                ) from exc
+
+            device, compute_type = _resolve_device_and_compute(cfg)
+            _update_job(
+                job_id,
+                status="running",
+                progress=8,
+                message=f"正在通过 FFmpeg 加载音频（设备：{device.upper()}，精度：{compute_type}）...",
+            )
+
+            audio = whisperx.load_audio(str(media_path))
+            total_duration = float(len(audio)) / 16000.0 if len(audio) > 0 else (get_media_duration_seconds(media_path) or 0.0)
+
+            local_model_dir = find_local_ct2_model_dir(tier_dir)
+            model_arg = str(local_model_dir) if local_model_dir else cfg.model_tier
+            source_note = f"本地目录 models/whisperx/{cfg.model_tier}/" if local_model_dir else f"下载至 models/whisperx/{cfg.model_tier}/"
+
+            _update_job(
+                job_id,
+                progress=20,
+                message=f"正在加载 WhisperX [{cfg.model_tier}] 模型（{source_note}）...",
+            )
+            asr_model = whisperx.load_model(
+                model_arg,
+                device=device,
+                compute_type=compute_type,
+                download_root=str(tier_dir),
+                language="en",
+            )
+
+            _update_job(
+                job_id,
+                progress=40,
+                message=f"正在使用 WhisperX [{cfg.model_tier}] 识别音频时间轴（音频时长 {total_duration:.1f}s）...",
+            )
+            asr_result = asr_model.transcribe(audio, batch_size=cfg.batch_size, language="en")
+
+            _update_job(
+                job_id,
+                progress=65,
+                message="正在加载英文 Wav2Vec2 对齐模型（models/whisperx/align/）进行词级时间戳精确对齐...",
+            )
+            align_model, align_metadata = whisperx.load_align_model(
+                language_code="en",
+                device=device,
+                model_dir=str(ALIGN_MODEL_DIR),
+            )
+            aligned_asr = whisperx.align(
+                asr_result["segments"],
+                align_model,
+                align_metadata,
+                audio,
+                device,
+                return_char_alignments=False,
+            )
+
+            # Collect all aligned words from WhisperX
+            all_words: list[dict[str, Any]] = []
+            for seg in aligned_asr.get("segments", []):
+                for w in seg.get("words", []):
+                    all_words.append(w)
+
+            _update_job(
+                job_id,
+                progress=82,
+                message=f"正在将 {len(all_words)} 个词级时间戳映射到第三步的 {len(clean_lines)} 条英文断句...",
+            )
+            cues = map_lines_to_word_timestamps(clean_lines, all_words, total_duration)
+
+            # Optional 2nd-pass wav2vec2 refinement directly on the exact Step-3 segmented lines
+            if cfg.refine_with_wav2vec2 and cues:
+                _update_job(
+                    job_id,
+                    progress=90,
+                    message="正在使用 Wav2Vec2 对第三步精确文本执行二次边界精修...",
+                )
+                try:
+                    coarse_segments = [
+                        {
+                            "text": c["en"],
+                            "start": max(0.0, c["start"] - 0.15),
+                            "end": min(total_duration, c["end"] + 0.15) if total_duration > 0 else c["end"] + 0.15,
+                        }
+                        for c in cues
+                    ]
+                    refined = whisperx.align(
+                        coarse_segments,
+                        align_model,
+                        align_metadata,
+                        audio,
+                        device,
+                        return_char_alignments=False,
+                    )
+                    refined_segs = refined.get("segments", [])
+                    if len(refined_segs) == len(cues):
+                        prev_end = 0.0
+                        for idx, rseg in enumerate(refined_segs):
+                            r_start = rseg.get("start")
+                            r_end = rseg.get("end")
+                            if r_start is not None and r_end is not None and float(r_end) > float(r_start):
+                                st = max(prev_end, float(r_start))
+                                ed = max(st + 0.2, float(r_end))
+                                cues[idx]["start"] = round(st, 3)
+                                cues[idx]["end"] = round(ed, 3)
+                            prev_end = cues[idx]["end"]
+                except Exception:
+                    # Keep 1st-pass DP aligned timestamps if 2nd-pass hits edge cases
+                    pass
+
+            # Release GPU/RAM promptly
+            del asr_model
+            del align_model
+            if device == "cuda":
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+            _update_job(
+                job_id,
+                status="completed",
+                progress=100,
+                message=f"对齐完成！共生成 {len(cues)} 条精确英文字幕（模型：{cfg.model_tier}，设备：{device.upper()}）。",
+                result={
+                    "cues": cues,
+                    "duration": round(total_duration, 3),
+                    "aligned_word_count": len(all_words),
+                    "device": device,
+                    "compute_type": compute_type,
+                    "model_tier": cfg.model_tier,
+                },
+            )
+        except Exception as exc:
+            _update_job(
+                job_id,
+                status="failed",
+                error=str(exc),
+                message=f"WhisperX 对齐失败：{exc}",
+            )
+        finally:
+            if old_hf_endpoint is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = old_hf_endpoint
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
+    """Install PyTorch + WhisperX dependencies directly into the active Python environment."""
+    with _JOBS_LOCK:
+        for existing in _JOBS.values():
+            if existing.get("type") == "install_env" and existing.get("status") in ("queued", "running"):
+                return str(existing["job_id"])
+
+    job_id = f"env_{uuid.uuid4().hex[:10]}"
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "type": "install_env",
+            "tier": mode,
+            "status": "queued",
+            "progress": 0,
+            "message": f"准备在当前虚拟环境中一键安装 PyTorch ({mode.upper()}) 与 WhisperX 依赖...",
+            "logs": [],
+            "error": None,
+            "result": None,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+
+    def _append_log(line: str) -> None:
+        clean = line.rstrip("\r\n")
+        if not clean:
+            return
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job is not None:
+                logs = job.setdefault("logs", [])
+                logs.append(clean)
+                if len(logs) > 120:
+                    del logs[: len(logs) - 120]
+                job["updated_at"] = time.time()
+
+    def _run_pip(cmd: list[str], start_pct: int, end_pct: int, step_label: str) -> None:
+        _update_job(job_id, status="running", progress=start_pct, message=step_label)
+        _append_log(f"> {' '.join(cmd)}")
+        env_vars = os.environ.copy()
+        env_vars["PYTHONIOENCODING"] = "utf-8"
+        env_vars["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env_vars,
+        )
+        lines_seen = 0
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            _append_log(line)
+            lines_seen += 1
+            # Smoothly advance progress across large dependency trees without stalling early
+            if lines_seen % 4 == 0:
+                ratio = lines_seen / (lines_seen + 80.0)
+                cur_pct = min(end_pct - 2, start_pct + int((end_pct - start_pct) * ratio))
+                _update_job(job_id, progress=cur_pct)
+        code = proc.wait()
+        if code != 0:
+            raise RuntimeError(f"pip 安装命令退出码 {code}，请查看下方安装日志排查网络或依赖问题。")
+        _update_job(job_id, progress=end_pct)
+
+    def _cleanup_broken_dists() -> None:
+        site_pkgs = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages"
+        if not site_pkgs.is_dir():
+            return
+        for item in site_pkgs.glob("~*"):
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    item.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _worker() -> None:
+        try:
+            py = sys.executable
+            mirror = (pip_mirror or "").strip()
+            req_file = PROJECT_ROOT / "backend" / "requirements-whisperx.txt"
+
+            _cleanup_broken_dists()
+
+            # Single-pass pip install so PyTorch + torchaudio + whisperx resolve compatible versions together
+            # (prevents installing torch 2.15 first and then downgrading to 2.8 for whisperx/pyannote-audio)
+            if mode == "cuda":
+                install_cmd = [
+                    py,
+                    "-m",
+                    "pip",
+                    "install",
+                    "torch",
+                    "torchaudio",
+                    "-r",
+                    str(req_file),
+                    "--extra-index-url",
+                    "https://download.pytorch.org/whl/cu121",
+                ]
+                if mirror:
+                    install_cmd.extend(["-i", mirror])
+                _run_pip(
+                    install_cmd,
+                    8,
+                    92,
+                    "步骤 1/2：正在统一解析并安装 PyTorch (CUDA 12.1) 与 WhisperX 全部依赖（体积较大，请耐心等待）...",
+                )
+            else:
+                install_cmd = [
+                    py,
+                    "-m",
+                    "pip",
+                    "install",
+                    "torch",
+                    "torchaudio",
+                    "-r",
+                    str(req_file),
+                ]
+                if mirror:
+                    install_cmd.extend(["-i", mirror])
+                else:
+                    install_cmd.extend(["--extra-index-url", "https://download.pytorch.org/whl/cpu"])
+                _run_pip(
+                    install_cmd,
+                    8,
+                    92,
+                    "步骤 1/2：正在统一解析并安装 PyTorch (CPU) 与 WhisperX 全部依赖（首次安装约需 1-3 分钟）...",
+                )
+
+            # Step 2: Verify import in subprocess & refresh metadata caches
+            _update_job(job_id, progress=95, message="步骤 2/2：正在校验本地 PyTorch 与 WhisperX 运行环境...")
+            importlib.invalidate_caches()
+            verify = subprocess.run(
+                [py, "-c", "import torch, torchaudio, whisperx; print('PyTorch:', torch.__version__, 'torchaudio:', torchaudio.__version__, 'CUDA:', torch.cuda.is_available())"],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if verify.stdout:
+                _append_log(verify.stdout.strip())
+            if verify.returncode != 0:
+                if verify.stderr:
+                    _append_log(verify.stderr.strip())
+                raise RuntimeError("依赖已安装，但导入校验失败，请检查下方日志或重启工作台。")
+
+            env_info = check_runtime_environment()
+            _update_job(
+                job_id,
+                status="completed",
+                progress=100,
+                message="环境安装成功！PyTorch 与 WhisperX 已就绪，可直接执行第四步本地对齐。",
+                result={"env": env_info},
+            )
+        except Exception as exc:
+            _update_job(
+                job_id,
+                status="failed",
+                error=str(exc),
+                message=f"环境安装失败：{exc}",
+            )
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
