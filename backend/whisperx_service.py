@@ -830,6 +830,41 @@ def _patch_whisperx_runtime_compat() -> None:
     except Exception:
         pass
 
+    # 4. Fix SpeechBrain LazyModule infinite recursion on Windows Embeddable Python (python312.zip):
+    #    When stdlib inspect.py lives inside python312.zip, inspect.getframeinfo() falls back to
+    #    inspect.getmodule(), which iterates sys.modules and touches LazyModule.__file__, re-entering
+    #    LazyModule.ensure_module() -> inspect.getframeinfo() infinitely. Reading f_code.co_filename
+    #    directly from sys._getframe() avoids the recursive inspect.getframeinfo() call completely.
+    try:
+        import speechbrain.utils.importutils as sb_importutils  # type: ignore
+
+        lazy_cls = getattr(sb_importutils, "LazyModule", None)
+        orig_ensure = getattr(lazy_cls, "ensure_module", None) if lazy_cls is not None else None
+        if lazy_cls is not None and callable(orig_ensure) and not getattr(orig_ensure, "_bss_safe_patched", False):
+            def _safe_ensure_module(self: Any, stacklevel: int) -> Any:
+                try:
+                    caller_filename = sys._getframe(stacklevel + 1).f_code.co_filename
+                except (ValueError, AttributeError):
+                    caller_filename = ""
+                if os.path.basename(caller_filename) == "inspect.py":
+                    raise AttributeError()
+
+                if self.lazy_module is None:
+                    try:
+                        if self.package is None:
+                            self.lazy_module = importlib.import_module(self.target)
+                        else:
+                            self.lazy_module = importlib.import_module(f".{self.target}", self.package)
+                    except Exception as e:
+                        raise ImportError(f"Lazy import of {repr(self)} failed") from e
+
+                return self.lazy_module
+
+            _safe_ensure_module._bss_safe_patched = True  # type: ignore[attr-defined]
+            lazy_cls.ensure_module = _safe_ensure_module  # type: ignore[assignment]
+    except Exception:
+        pass
+
 
 def _format_hf_download_error(exc: Exception, endpoint: str) -> str:
     raw = _strip_ansi(str(exc))
