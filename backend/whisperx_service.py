@@ -1283,6 +1283,71 @@ def start_alignment_job(media_path: Path, lines: list[str], cfg: WhisperXConfig)
     return job_id
 
 
+_EMBEDDABLE_SITECUSTOMIZE_MARKER = "# BSS_EMBEDDABLE_PIP_BUILD_ENV_BRIDGE"
+_EMBEDDABLE_SITECUSTOMIZE_BLOCK = """# BSS_EMBEDDABLE_PIP_BUILD_ENV_BRIDGE
+# Windows Embeddable Python uses a ._pth file which ignores PYTHONPATH at startup,
+# preventing pip's isolated build-env sitecustomize.py from loading when building sdists (e.g. docopt).
+import os as _bss_os
+import sys as _bss_sys
+
+_bss_pypath = _bss_os.environ.get("PYTHONPATH", "")
+if _bss_pypath:
+    _bss_exe_dir = _bss_os.path.dirname(_bss_os.path.abspath(_bss_sys.executable))
+    for _bss_entry in _bss_pypath.split(_bss_os.pathsep):
+        _bss_entry = _bss_entry.strip()
+        if not _bss_entry or "pip-build-env-" not in _bss_entry.lower():
+            continue
+        _bss_pip_sc = _bss_os.path.join(_bss_entry, "sitecustomize.py")
+        if _bss_os.path.isfile(_bss_pip_sc):
+            try:
+                with open(_bss_pip_sc, "r", encoding="utf-8") as _bss_fp:
+                    _bss_code = _bss_fp.read()
+                exec(
+                    compile(_bss_code, _bss_pip_sc, "exec"),
+                    {"__name__": "sitecustomize", "__file__": _bss_pip_sc},
+                )
+            except Exception:
+                if _bss_entry not in _bss_sys.path:
+                    _bss_sys.path.insert(0, _bss_entry)
+            # Embeddable Python stores stdlib .pyd extensions directly beside python.exe (no DLLs/ folder);
+            # pip's sitecustomize.py drops sys.prefix via site.getsitepackages(), so restore it at the end.
+            if (
+                _bss_os.path.isdir(_bss_exe_dir)
+                and not _bss_os.path.isdir(_bss_os.path.join(_bss_exe_dir, "DLLs"))
+                and not any(_bss_os.path.normcase(p) == _bss_os.path.normcase(_bss_exe_dir) for p in _bss_sys.path)
+            ):
+                _bss_sys.path.append(_bss_exe_dir)
+        elif _bss_os.path.isdir(_bss_entry) and _bss_entry not in _bss_sys.path:
+            _bss_sys.path.insert(0, _bss_entry)
+"""
+
+
+def _ensure_embeddable_pip_build_env() -> bool:
+    """
+    Detect Windows Embeddable Python (presence of python*._pth next to python.exe) and
+    ensure Lib/site-packages/sitecustomize.py bridges pip's PEP 517 isolated build env.
+    Returns True if sitecustomize.py was created or updated.
+    """
+    exe_dir = Path(sys.executable).resolve().parent
+    if not any(exe_dir.glob("python*._pth")):
+        return False
+
+    site_pkgs = exe_dir / "Lib" / "site-packages"
+    site_pkgs.mkdir(parents=True, exist_ok=True)
+    sc_path = site_pkgs / "sitecustomize.py"
+
+    if sc_path.is_file():
+        existing = sc_path.read_text(encoding="utf-8", errors="ignore")
+        if _EMBEDDABLE_SITECUSTOMIZE_MARKER in existing:
+            return False
+        updated = existing.rstrip() + "\n\n" + _EMBEDDABLE_SITECUSTOMIZE_BLOCK
+        sc_path.write_text(updated, encoding="utf-8")
+        return True
+
+    sc_path.write_text(_EMBEDDABLE_SITECUSTOMIZE_BLOCK, encoding="utf-8")
+    return True
+
+
 def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
     """Install PyTorch + WhisperX dependencies directly into the active Python environment."""
     with _JOBS_LOCK:
@@ -1381,6 +1446,34 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
             req_file = PROJECT_ROOT / "backend" / "requirements-whisperx.txt"
 
             _cleanup_broken_dists()
+            if _ensure_embeddable_pip_build_env():
+                _append_log("已为便携版 Python 写入 pip PEP 517 隔离构建兼容桥接 (sitecustomize.py)。")
+
+            # Ensure setuptools & wheel are installed (Python 3.12+ does not bundle them,
+            # and sdists like docopt require setuptools.build_meta to build wheels).
+            missing_build_deps: list[str] = []
+            for pkg in ("setuptools", "wheel"):
+                try:
+                    importlib.metadata.version(pkg)
+                except importlib.metadata.PackageNotFoundError:
+                    missing_build_deps.append(pkg)
+            if missing_build_deps:
+                prep_cmd = [
+                    py,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-warn-script-location",
+                    *missing_build_deps,
+                ]
+                if mirror:
+                    prep_cmd.extend(["-i", mirror])
+                _run_pip(
+                    prep_cmd,
+                    3,
+                    8,
+                    f"准备构建工具：正在安装 {', '.join(missing_build_deps)}...",
+                )
 
             # Single-pass pip install so PyTorch + torchaudio + whisperx resolve compatible versions together
             # (prevents installing torch 2.15 first and then downgrading to 2.8 for whisperx/pyannote-audio)

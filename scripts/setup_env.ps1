@@ -119,6 +119,55 @@ if (-not (Test-Path $SitePackagesDir)) {
     New-Item -ItemType Directory -Force -Path $SitePackagesDir | Out-Null
 }
 
+# Ensure pip PEP 517 build isolation works on Windows Embeddable Python (._pth ignores PYTHONPATH)
+$SiteCustomizePath = Join-Path $SitePackagesDir "sitecustomize.py"
+$SiteCustomizeMarker = "# BSS_EMBEDDABLE_PIP_BUILD_ENV_BRIDGE"
+$SiteCustomizeBlock = @'
+# BSS_EMBEDDABLE_PIP_BUILD_ENV_BRIDGE
+# Windows Embeddable Python uses a ._pth file which ignores PYTHONPATH at startup,
+# preventing pip's isolated build-env sitecustomize.py from loading when building sdists (e.g. docopt).
+import os as _bss_os
+import sys as _bss_sys
+
+_bss_pypath = _bss_os.environ.get("PYTHONPATH", "")
+if _bss_pypath:
+    _bss_exe_dir = _bss_os.path.dirname(_bss_os.path.abspath(_bss_sys.executable))
+    for _bss_entry in _bss_pypath.split(_bss_os.pathsep):
+        _bss_entry = _bss_entry.strip()
+        if not _bss_entry or "pip-build-env-" not in _bss_entry.lower():
+            continue
+        _bss_pip_sc = _bss_os.path.join(_bss_entry, "sitecustomize.py")
+        if _bss_os.path.isfile(_bss_pip_sc):
+            try:
+                with open(_bss_pip_sc, "r", encoding="utf-8") as _bss_fp:
+                    _bss_code = _bss_fp.read()
+                exec(
+                    compile(_bss_code, _bss_pip_sc, "exec"),
+                    {"__name__": "sitecustomize", "__file__": _bss_pip_sc},
+                )
+            except Exception:
+                if _bss_entry not in _bss_sys.path:
+                    _bss_sys.path.insert(0, _bss_entry)
+            # Embeddable Python stores stdlib .pyd extensions directly beside python.exe (no DLLs/ folder);
+            # pip's sitecustomize.py drops sys.prefix via site.getsitepackages(), so restore it at the end.
+            if (
+                _bss_os.path.isdir(_bss_exe_dir)
+                and not _bss_os.path.isdir(_bss_os.path.join(_bss_exe_dir, "DLLs"))
+                and not any(_bss_os.path.normcase(p) == _bss_os.path.normcase(_bss_exe_dir) for p in _bss_sys.path)
+            ):
+                _bss_sys.path.append(_bss_exe_dir)
+        elif _bss_os.path.isdir(_bss_entry) and _bss_entry not in _bss_sys.path:
+            _bss_sys.path.insert(0, _bss_entry)
+'@
+if (Test-Path $SiteCustomizePath) {
+    $ExistingSc = [System.IO.File]::ReadAllText($SiteCustomizePath, $Utf8NoBom)
+    if ($ExistingSc -notmatch [regex]::Escape($SiteCustomizeMarker)) {
+        [System.IO.File]::WriteAllText($SiteCustomizePath, ($ExistingSc.TrimEnd() + "`n`n" + $SiteCustomizeBlock + "`n"), $Utf8NoBom)
+    }
+} else {
+    [System.IO.File]::WriteAllText($SiteCustomizePath, ($SiteCustomizeBlock + "`n"), $Utf8NoBom)
+}
+
 # Isolate PATH so this session prioritizes the portable Python 3.12
 $env:PATH = "$PortablePyDir;$ScriptsDir;$env:PATH"
 $env:PYTHONUTF8 = "1"
@@ -206,7 +255,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sys.path.insert(0, whl_path)
     from pip._internal.cli.main import main as pip_main
     host = urllib.parse.urlparse(mirror).hostname or ""
-    args = ["install", "--no-warn-script-location", "-i", mirror, "pip"]
+    args = ["install", "--no-warn-script-location", "-i", mirror, "pip", "setuptools", "wheel"]
     if host:
         args.extend(["--trusted-host", host])
     rc = pip_main(args)
@@ -235,6 +284,24 @@ with tempfile.TemporaryDirectory() as tmp:
             throw "安装 pip 失败（退出码 $LASTEXITCODE）。"
         }
         Remove-Item -Path $GetPipPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Ensure setuptools and wheel are available for source builds (Python 3.12+ does not bundle them)
+$HasBuildTools = $false
+try {
+    & $PythonExe -c "import setuptools, wheel" 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $HasBuildTools = $true
+    }
+} catch {
+    $HasBuildTools = $false
+}
+if (-not $HasBuildTools) {
+    Write-Host "正在补装 Python 构建工具 (setuptools, wheel) ..." -ForegroundColor Cyan
+    & $PythonExe -m pip install setuptools wheel @PipExtra
+    if ($LASTEXITCODE -ne 0) {
+        throw "安装 setuptools / wheel 失败（退出码 $LASTEXITCODE）。"
     }
 }
 
