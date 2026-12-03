@@ -1348,6 +1348,68 @@ def _ensure_embeddable_pip_build_env() -> bool:
     return True
 
 
+def _pip_supports_raw_progress() -> bool:
+    """Return True if installed pip supports `--progress-bar raw` (pip >= 23.1)."""
+    try:
+        ver = importlib.metadata.version("pip")
+        nums = [int(p) for p in re.findall(r"\d+", ver)[:2]]
+        return tuple(nums) >= (23, 1)
+    except Exception:
+        return True
+
+
+_PIP_DOWNLOADING_RE = re.compile(r"^\s*Downloading\s+(\S+)")
+_PIP_RAW_PROGRESS_RE = re.compile(r"^\s*Progress\s+(\d+)\s+of\s+(\d+)\s*$")
+_PIP_COLLECTING_RE = re.compile(r"^\s*Collecting\s+([A-Za-z0-9_.-]+)")
+_PIP_BUILDING_RE = re.compile(r"^\s*Building wheel for\s+([A-Za-z0-9_.-]+)")
+_PIP_INSTALLING_RE = re.compile(r"^\s*Installing collected packages:\s*(.+)$")
+
+
+def _format_pip_artifact_label(raw_target: str) -> str:
+    base = raw_target.rsplit("/", 1)[-1].split("#", 1)[0].split("?", 1)[0]
+    if base.endswith(".metadata"):
+        base = base[: -len(".metadata")]
+    if base.endswith(".whl"):
+        parts = base[:-4].split("-")
+        if len(parts) >= 2:
+            return f"{parts[0]}-{parts[1]}"
+    return base if len(base) <= 40 else (base[:37] + "...")
+
+
+def _get_active_site_packages_dir() -> Path | None:
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates: list[Path] = []
+    if any(exe_dir.glob("python*._pth")):
+        candidates.append(exe_dir / "Lib" / "site-packages")
+    purelib = sysconfig.get_paths().get("purelib")
+    if purelib:
+        candidates.append(Path(purelib))
+    candidates.append(exe_dir / "Lib" / "site-packages")
+    candidates.append(exe_dir.parent / "Lib" / "site-packages")
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return None
+
+
+def _snapshot_dist_info_dirs(site_pkgs: Path | None) -> dict[str, float]:
+    """Return {dist_info_name: mtime} for all *.dist-info directories in site-packages."""
+    if site_pkgs is None or not site_pkgs.is_dir():
+        return {}
+    result: dict[str, float] = {}
+    try:
+        with os.scandir(site_pkgs) as it:
+            for entry in it:
+                if entry.name.endswith(".dist-info") and entry.is_dir(follow_symlinks=False):
+                    try:
+                        result[entry.name] = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return result
+
+
 def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
     """Install PyTorch + WhisperX dependencies directly into the active Python environment."""
     with _JOBS_LOCK:
@@ -1364,6 +1426,8 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
             "status": "queued",
             "progress": 0,
             "message": f"准备在当前虚拟环境中一键安装 PyTorch ({mode.upper()}) 与 WhisperX 依赖...",
+            "stage": "preparing",
+            "speed_display": None,
             "logs": [],
             "error": None,
             "result": None,
@@ -1385,13 +1449,98 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
                 job["updated_at"] = time.time()
 
     def _run_pip(cmd: list[str], start_pct: int, end_pct: int, step_label: str) -> None:
-        _update_job(job_id, status="running", progress=start_pct, message=step_label)
+        use_raw_bar = _pip_supports_raw_progress()
+        run_cmd = list(cmd)
+        if use_raw_bar and "--progress-bar" not in run_cmd:
+            run_cmd.extend(["--progress-bar", "raw"])
+
+        _update_job(
+            job_id,
+            status="running",
+            progress=start_pct,
+            message=step_label,
+            stage="resolving",
+            speed_display=None,
+        )
         _append_log(f"> {' '.join(cmd)}")
         env_vars = os.environ.copy()
         env_vars["PYTHONIOENCODING"] = "utf-8"
+        env_vars["PYTHONUNBUFFERED"] = "1"
         env_vars["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+
+        site_pkgs = _get_active_site_packages_dir()
+        initial_dists = _snapshot_dist_info_dirs(site_pkgs)
+
+        span = max(1, end_pct - start_pct)
+        resolve_end = start_pct + int(span * 0.17)
+        download_end = start_pct + int(span * 0.65)
+        build_end = start_pct + int(span * 0.72)
+        install_end = max(build_end, end_pct - 1)
+
+        state_lock = threading.Lock()
+        state: dict[str, Any] = {
+            "pct": start_pct,
+            "collected_count": 0,
+            "downloaded_count": 0,
+            "current_dl_name": "",
+            "current_dl_started": 0.0,
+            "current_dl_last_ts": 0.0,
+            "current_dl_last_bytes": 0,
+            "current_dl_speed_bps": 0.0,
+            "last_emit_ts": 0.0,
+            "install_phase": False,
+            "install_total": 0,
+            "install_base_pct": build_end,
+            "install_started_wall": 0.0,
+        }
+
+        stop_watcher = threading.Event()
+
+        def _watch_unpack_progress() -> None:
+            while not stop_watcher.wait(0.8):
+                with state_lock:
+                    if not state["install_phase"] or state["install_total"] <= 0:
+                        continue
+                    total_pkgs = int(state["install_total"])
+                    base_pct = int(state["install_base_pct"])
+                    started_wall = float(state["install_started_wall"])
+                    cur_pct = int(state["pct"])
+
+                cur_dists = _snapshot_dist_info_dirs(site_pkgs)
+                completed: list[tuple[float, str]] = []
+                for name, mtime in cur_dists.items():
+                    prev_mtime = initial_dists.get(name)
+                    if prev_mtime is None or mtime > max(prev_mtime, started_wall - 1.0):
+                        completed.append((mtime, name[: -len(".dist-info")]))
+
+                done_cnt = min(total_pkgs, len(completed))
+                ratio = done_cnt / max(1, total_pkgs)
+                new_pct = max(cur_pct, min(install_end, base_pct + int((install_end - base_pct) * ratio)))
+                with state_lock:
+                    if not state["install_phase"]:
+                        continue
+                    state["pct"] = new_pct
+
+                if done_cnt > 0:
+                    completed.sort(key=lambda item: item[0], reverse=True)
+                    latest_pkg = completed[0][1]
+                    msg = f"正在解压并安装依赖组件：{done_cnt} / {total_pkgs}（最新：{latest_pkg}，磁盘写入中...）"
+                else:
+                    msg = f"正在解压并写入大体积组件（共 {total_pkgs} 个包，磁盘写入与杀软扫描需 1-3 分钟，请勿关闭）..."
+
+                _update_job(
+                    job_id,
+                    progress=new_pct,
+                    message=msg,
+                    stage="installing",
+                    speed_display=f"{done_cnt}/{total_pkgs} 组件",
+                )
+
+        watcher_thread = threading.Thread(target=_watch_unpack_progress, daemon=True)
+        watcher_thread.start()
+
         proc = subprocess.Popen(
-            cmd,
+            run_cmd,
             cwd=str(PROJECT_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1400,20 +1549,186 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
             errors="replace",
             env=env_vars,
         )
-        lines_seen = 0
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            _append_log(line)
-            lines_seen += 1
-            # Smoothly advance progress across large dependency trees without stalling early
-            if lines_seen % 4 == 0:
-                ratio = lines_seen / (lines_seen + 80.0)
-                cur_pct = min(end_pct - 2, start_pct + int((end_pct - start_pct) * ratio))
-                _update_job(job_id, progress=cur_pct)
-        code = proc.wait()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.strip()
+
+                # Intercept pip `--progress-bar raw` lines without spamming the terminal log
+                raw_m = _PIP_RAW_PROGRESS_RE.match(stripped)
+                if raw_m:
+                    done_bytes = int(raw_m.group(1))
+                    total_bytes = int(raw_m.group(2))
+                    now = time.monotonic()
+                    with state_lock:
+                        dl_name = state["current_dl_name"] or "依赖包"
+                        if state["current_dl_started"] <= 0.0:
+                            state["current_dl_started"] = now
+                            state["current_dl_last_ts"] = now
+                            state["current_dl_last_bytes"] = done_bytes
+                        dt = now - state["current_dl_last_ts"]
+                        if dt >= 0.25 and done_bytes >= state["current_dl_last_bytes"]:
+                            inst_bps = (done_bytes - state["current_dl_last_bytes"]) / dt
+                            prev_bps = state["current_dl_speed_bps"]
+                            state["current_dl_speed_bps"] = (
+                                inst_bps if prev_bps <= 0 else (prev_bps * 0.65 + inst_bps * 0.35)
+                            )
+                            state["current_dl_last_ts"] = now
+                            state["current_dl_last_bytes"] = done_bytes
+                        speed_bps = state["current_dl_speed_bps"]
+                        if speed_bps <= 0 and done_bytes > 0:
+                            speed_bps = done_bytes / max(0.1, now - state["current_dl_started"])
+
+                        file_frac = (min(done_bytes, total_bytes) / total_bytes) if total_bytes > 0 else 0.0
+                        eff = state["downloaded_count"] + file_frac
+                        dl_ratio = eff / (eff + 28.0)
+                        new_pct = max(
+                            state["pct"],
+                            min(download_end, resolve_end + int((download_end - resolve_end) * dl_ratio)),
+                        )
+                        state["pct"] = new_pct
+                        should_emit = (now - state["last_emit_ts"] >= 0.35) or (
+                            total_bytes > 0 and done_bytes >= total_bytes
+                        )
+                        if should_emit:
+                            state["last_emit_ts"] = now
+
+                    if should_emit:
+                        speed_str = f"{_format_bytes(int(speed_bps))}/s" if speed_bps > 0 else "计算中..."
+                        if total_bytes > 0:
+                            pct_str = f"{min(100.0, done_bytes * 100.0 / total_bytes):.1f}%"
+                            msg = (
+                                f"正在下载 {dl_name}："
+                                f"{_format_bytes(min(done_bytes, total_bytes))} / {_format_bytes(total_bytes)} "
+                                f"（{pct_str}，{speed_str}）"
+                            )
+                        else:
+                            msg = f"正在下载 {dl_name}：已接收 {_format_bytes(done_bytes)}（{speed_str}）"
+                        _update_job(
+                            job_id,
+                            progress=new_pct,
+                            message=msg,
+                            stage="downloading",
+                            speed_display=speed_str,
+                        )
+                    continue
+
+                _append_log(line)
+
+                col_m = _PIP_COLLECTING_RE.match(line)
+                if col_m:
+                    pkg_name = col_m.group(1)
+                    with state_lock:
+                        state["collected_count"] += 1
+                        cnt = state["collected_count"]
+                        r = cnt / (cnt + 35.0)
+                        new_pct = max(state["pct"], min(resolve_end, start_pct + int((resolve_end - start_pct) * r)))
+                        state["pct"] = new_pct
+                    _update_job(
+                        job_id,
+                        progress=new_pct,
+                        message=f"正在解析依赖：{pkg_name}（已分析 {cnt} 个依赖项）...",
+                        stage="resolving",
+                        speed_display=None,
+                    )
+                    continue
+
+                dl_m = _PIP_DOWNLOADING_RE.match(line)
+                if dl_m:
+                    artifact = _format_pip_artifact_label(dl_m.group(1))
+                    now = time.monotonic()
+                    with state_lock:
+                        if state["current_dl_name"]:
+                            state["downloaded_count"] += 1
+                        state["current_dl_name"] = artifact
+                        state["current_dl_started"] = now
+                        state["current_dl_last_ts"] = now
+                        state["current_dl_last_bytes"] = 0
+                        state["current_dl_speed_bps"] = 0.0
+                        eff = state["downloaded_count"]
+                        dl_ratio = eff / (eff + 28.0)
+                        new_pct = max(
+                            state["pct"],
+                            min(download_end, resolve_end + int((download_end - resolve_end) * dl_ratio)),
+                        )
+                        state["pct"] = new_pct
+                    _update_job(
+                        job_id,
+                        progress=new_pct,
+                        message=f"正在下载 {artifact}...",
+                        stage="downloading",
+                        speed_display=None,
+                    )
+                    continue
+
+                if stripped.startswith("Using cached "):
+                    with state_lock:
+                        state["downloaded_count"] += 1
+                        eff = state["downloaded_count"]
+                        dl_ratio = eff / (eff + 28.0)
+                        new_pct = max(
+                            state["pct"],
+                            min(download_end, resolve_end + int((download_end - resolve_end) * dl_ratio)),
+                        )
+                        state["pct"] = new_pct
+                    _update_job(job_id, progress=new_pct, stage="downloading")
+                    continue
+
+                bld_m = _PIP_BUILDING_RE.match(line)
+                if bld_m:
+                    pkg_name = bld_m.group(1)
+                    with state_lock:
+                        new_pct = max(state["pct"], min(build_end, download_end + max(1, (build_end - download_end) // 2)))
+                        state["pct"] = new_pct
+                    _update_job(
+                        job_id,
+                        progress=new_pct,
+                        message=f"正在从源码编译依赖包：{pkg_name}...",
+                        stage="building",
+                        speed_display="编译中",
+                    )
+                    continue
+
+                inst_m = _PIP_INSTALLING_RE.match(line)
+                if inst_m:
+                    pkgs = [p.strip() for p in inst_m.group(1).split(",") if p.strip()]
+                    total_pkgs = len(pkgs)
+                    with state_lock:
+                        base_pct = max(state["pct"], build_end)
+                        state["pct"] = base_pct
+                        state["install_phase"] = True
+                        state["install_total"] = total_pkgs
+                        state["install_base_pct"] = base_pct
+                        state["install_started_wall"] = time.time()
+                    _update_job(
+                        job_id,
+                        progress=base_pct,
+                        message=f"正在解压并安装 {total_pkgs} 个依赖组件到本地环境（磁盘写入中，请耐心等待）...",
+                        stage="installing",
+                        speed_display=f"0/{total_pkgs} 组件",
+                    )
+                    continue
+
+                if stripped.startswith("Successfully installed "):
+                    with state_lock:
+                        state["install_phase"] = False
+                        state["pct"] = end_pct
+                    _update_job(
+                        job_id,
+                        progress=end_pct,
+                        message="依赖包已全部解压安装完成，准备执行运行校验...",
+                        stage="installed",
+                        speed_display=None,
+                    )
+
+            code = proc.wait()
+        finally:
+            stop_watcher.set()
+            watcher_thread.join(timeout=2.0)
+
         if code != 0:
             raise RuntimeError(f"pip 安装命令退出码 {code}，请查看下方安装日志排查网络或依赖问题。")
-        _update_job(job_id, progress=end_pct)
+        _update_job(job_id, progress=end_pct, speed_display=None)
 
     def _cleanup_broken_dists() -> None:
         candidates: list[Path] = []
@@ -1521,7 +1836,13 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
                 )
 
             # Step 2: Verify import in subprocess & refresh metadata caches
-            _update_job(job_id, progress=95, message="步骤 2/2：正在校验本地 PyTorch 与 WhisperX 运行环境...")
+            _update_job(
+                job_id,
+                progress=95,
+                message="步骤 2/2：正在首次加载并校验 PyTorch 与 WhisperX 原生库（首次加载通常需 10-30 秒）...",
+                stage="verifying",
+                speed_display="校验中",
+            )
             importlib.invalidate_caches()
             verify = subprocess.run(
                 [
@@ -1534,7 +1855,7 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=120,
             )
             if verify.stdout:
                 _append_log(verify.stdout.strip())
@@ -1549,12 +1870,16 @@ def start_env_install_job(mode: str = "cpu", pip_mirror: str = "") -> str:
                 status="completed",
                 progress=100,
                 message="环境安装成功！PyTorch 与 WhisperX 已就绪，可直接执行第四步本地对齐。",
+                stage="completed",
+                speed_display=None,
                 result={"env": env_info},
             )
         except Exception as exc:
             _update_job(
                 job_id,
                 status="failed",
+                stage="failed",
+                speed_display=None,
                 error=str(exc),
                 message=f"环境安装失败：{exc}",
             )

@@ -124,6 +124,10 @@ export interface JobStatus {
   logs?: string[];
   error: string | null;
   result: any;
+  created_at?: number;
+  updated_at?: number;
+  stage?: string;
+  speed_display?: string | null;
 }
 
 export interface HistoryRecordSummary {

@@ -41,6 +41,37 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
   const logBoxRef = useRef<HTMLPreElement>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [nowSec, setNowSec] = useState<number>(() => Date.now() / 1000);
+
+  const isAnyJobActive =
+    installJob?.status === 'queued' ||
+    installJob?.status === 'running' ||
+    activeJob?.status === 'queued' ||
+    activeJob?.status === 'running';
+
+  useEffect(() => {
+    if (!isAnyJobActive) return;
+    setNowSec(Date.now() / 1000);
+    const timer = window.setInterval(() => {
+      setNowSec(Date.now() / 1000);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isAnyJobActive]);
+
+  const formatJobElapsed = (job: JobStatus): string => {
+    if (!job.created_at) return '00:00';
+    const endTs =
+      job.status === 'completed' || job.status === 'failed'
+        ? (job.updated_at || nowSec)
+        : nowSec;
+    const total = Math.max(0, Math.floor(endTs - job.created_at));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    return hrs > 0 ? `${String(hrs).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+  };
 
   const refreshStatus = async () => {
     setLoading(true);
@@ -121,7 +152,7 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
           );
         }
       }
-    }, 1000);
+    }, 700);
     return () => window.clearInterval(timer);
   }, [installJob?.job_id, installJob?.status]);
 
@@ -300,14 +331,39 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
 
                   {installJob && (
                     <div style={{ width: '100%' }}>
-                      <div className="row-between" style={{ marginBottom: 6 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      <div className="row-between" style={{ marginBottom: 6, gap: 10, alignItems: 'center' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, flex: 1, minWidth: 0 }}>
                           安装进度：{installJob.progress}% · {installJob.message}
                         </span>
-                        <span className="muted mono">{installJob.status}</span>
+                        <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+                          {installJob.speed_display &&
+                            (installJob.status === 'queued' || installJob.status === 'running') && (
+                              <span className="pill pill-cyan mono" style={{ padding: '1px 8px', fontSize: 11 }}>
+                                {installJob.speed_display}
+                              </span>
+                            )}
+                          {installJob.status === 'queued' || installJob.status === 'running' ? (
+                            <span className="live-status mono">
+                              <span className="live-dot" />
+                              运行中 · {formatJobElapsed(installJob)}
+                            </span>
+                          ) : (
+                            <span className="muted mono">
+                              {installJob.status === 'completed' ? '已完成' : '已失败'} · 用时{' '}
+                              {formatJobElapsed(installJob)}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="progress-track">
-                        <div className="progress-fill" style={{ width: `${installJob.progress}%` }} />
+                        <div
+                          className={`progress-fill ${
+                            installJob.status === 'queued' || installJob.status === 'running'
+                              ? 'progress-fill-active'
+                              : ''
+                          }`}
+                          style={{ width: `${installJob.progress}%` }}
+                        />
                       </div>
                       {installJob.logs && installJob.logs.length > 0 && (
                         <pre ref={logBoxRef} className="terminal-log mono">
@@ -402,10 +458,24 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                   <strong>
                     模型 [{activeJob.tier}] 部署进度：{activeJob.progress}%
                   </strong>
-                  <span className="muted">{activeJob.status}</span>
+                  {activeJob.status === 'queued' || activeJob.status === 'running' ? (
+                    <span className="live-status mono">
+                      <span className="live-dot" />
+                      运行中 · {formatJobElapsed(activeJob)}
+                    </span>
+                  ) : (
+                    <span className="muted mono">
+                      {activeJob.status === 'completed' ? '已完成' : '已失败'} · 用时 {formatJobElapsed(activeJob)}
+                    </span>
+                  )}
                 </div>
                 <div className="progress-track" style={{ marginBottom: 6 }}>
-                  <div className="progress-fill" style={{ width: `${activeJob.progress}%` }} />
+                  <div
+                    className={`progress-fill ${
+                      activeJob.status === 'queued' || activeJob.status === 'running' ? 'progress-fill-active' : ''
+                    }`}
+                    style={{ width: `${activeJob.progress}%` }}
+                  />
                 </div>
                 <div style={{ fontSize: 12 }}>{activeJob.message}</div>
               </div>
