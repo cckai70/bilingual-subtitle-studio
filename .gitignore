@@ -20,6 +20,7 @@ outputs/
 # Local WhisperX model weights (large binary files > 100MB)
 models/whisperx/*
 !models/whisperx/README.txt
+!models/whisperx/nltk_data/
 
 # Environment variables & secrets
 .env
